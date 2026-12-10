@@ -809,6 +809,45 @@ export class RustDeskWebSession {
     });
   }
 
+  /**
+   * Sends a native multi-touch frame (PointerDeviceEvent.multi_touch) to the controlled host.
+   * Coordinates x, y are normalized 0.0..1.0 within the active display.
+   * phase: 1 = DOWN, 2 = MOVE, 3 = UP, 4 = CANCEL.
+   */
+  sendMultiTouchFrame(
+    display: number,
+    contacts: Array<{
+      id: number;
+      phase: 1 | 2 | 3 | 4;
+      x: number;
+      y: number;
+      pressure?: number;
+      contactWidth?: number;
+      contactHeight?: number;
+    }>,
+    cancelAll = false,
+  ): void {
+    this.sendMediaMessage({
+      pointer_device_event: {
+        multi_touch: {
+          display,
+          cancel_all: cancelAll,
+          timestamp_us: Math.round(performance.now() * 1000),
+          contacts: contacts.map((c) => ({
+            id: c.id >>> 0,
+            phase: c.phase,
+            x: Math.min(1, Math.max(0, c.x)),
+            y: Math.min(1, Math.max(0, c.y)),
+            contact_width: c.contactWidth || 0,
+            contact_height: c.contactHeight || 0,
+            pressure: c.pressure ?? 0.5,
+            orientation: -1,
+          })),
+        },
+      },
+    });
+  }
+
   sendKeyPayload(payload: RustDeskKeyPayload, down: boolean): void {
     this.sendMediaMessage({
       key_event: {

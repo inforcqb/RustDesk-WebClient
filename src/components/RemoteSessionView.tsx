@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeftRight,
   Clipboard,
+  Fingerprint,
   Hand,
   Keyboard,
   Maximize2,
@@ -91,6 +92,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [muted, setMuted] = useState(false);
   const [scaleMode, setScaleMode] = useState<'fit' | 'original'>('fit');
+  const [canvasZoom, setCanvasZoom] = useState(1);
+  const [canvasPan, setCanvasPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [touchMode, setTouchMode] = useState<TouchInputMode>(preferences.defaultTouchMode);
   const [codecPref, setCodecPref] = useState<CodecPreference>('auto');
   const [qualityPref, setQualityPref] = useState<QualityPreset | 'custom'>('balanced');
@@ -117,11 +120,45 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     rttMs: 0,
   });
 
-  // Track active touch pointers for trackpad / two-finger scroll / long-press right-click
-  const activeTouchesRef = useRef<Map<number, { x: number; y: number; startX: number; startY: number; startTime: number }>>(
-    new Map(),
-  );
+  // Track active touch pointers for native multi-touch, canvas pinch-zoom/pan, two-finger scroll & long-press
+  const activeTouchesRef = useRef<
+    Map<
+      number,
+      { x: number; y: number; startX: number; startY: number; startTime: number; pressure: number }
+    >
+  >(new Map());
+  const pinchRef = useRef<{
+    lastDist: number;
+    lastMidX: number;
+    lastMidY: number;
+    wasPinching: boolean;
+  } | null>(null);
+  const canvasZoomRef = useRef(1);
   const longPressTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    canvasZoomRef.current = canvasZoom;
+  }, [canvasZoom]);
+
+  // Block native browser pinch-zoom and overscroll on the remote viewport (Chrome Android & iOS Safari)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const preventNativeZoom = (ev: Event) => {
+      const targetEl = ev.target as Node | null;
+      if (targetEl === el || targetEl === canvasRef.current) {
+        ev.preventDefault();
+      }
+    };
+    el.addEventListener('touchmove', preventNativeZoom, { passive: false });
+    el.addEventListener('gesturestart', preventNativeZoom, { passive: false });
+    el.addEventListener('gesturechange', preventNativeZoom, { passive: false });
+    return () => {
+      el.removeEventListener('touchmove', preventNativeZoom);
+      el.removeEventListener('gesturestart', preventNativeZoom);
+      el.removeEventListener('gesturechange', preventNativeZoom);
+    };
+  }, []);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -250,19 +287,48 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     };
   }
 
-  const toRemoteDesktopCoords = (clientX: number, clientY: number): { x: number; y: number } => {
+  const toNormalizedCanvasCoords = (clientX: number, clientY: number): { nx: number; ny: number } => {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
+    if (!canvas) return { nx: 0, ny: 0 };
     const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    const nx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    const ny = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    if (rect.width <= 0 || rect.height <= 0) return { nx: 0, ny: 0 };
+    return {
+      nx: Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)),
+      ny: Math.min(1, Math.max(0, (clientY - rect.top) / rect.height)),
+    };
+  };
+
+  const toRemoteDesktopCoords = (clientX: number, clientY: number): { x: number; y: number } => {
+    const { nx, ny } = toNormalizedCanvasCoords(clientX, clientY);
     const baseX = activeDisplay?.x || 0;
     const baseY = activeDisplay?.y || 0;
     return {
       x: baseX + nx * logicalW,
       y: baseY + ny * logicalH,
     };
+  };
+
+  const emitNativeTouchFrame = (changedId: number, changedPhase: 1 | 2 | 3 | 4) => {
+    const contacts: Array<{
+      id: number;
+      phase: 1 | 2 | 3 | 4;
+      x: number;
+      y: number;
+      pressure: number;
+    }> = [];
+    for (const [pid, pt] of activeTouchesRef.current.entries()) {
+      const { nx, ny } = toNormalizedCanvasCoords(pt.x, pt.y);
+      contacts.push({
+        id: pid,
+        phase: pid === changedId ? changedPhase : 2,
+        x: nx,
+        y: ny,
+        pressure: pt.pressure,
+      });
+    }
+    if (contacts.length > 0) {
+      sessionRef.current?.sendMultiTouchFrame(currentDisplay, contacts, false);
+    }
   };
 
   const clearLongPress = () => {
@@ -289,14 +355,33 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       startX: e.clientX,
       startY: e.clientY,
       startTime: Date.now(),
+      pressure: e.pressure > 0 ? e.pressure : 0.5,
     });
+
+    if (touchMode === 'native') {
+      clearLongPress();
+      emitNativeTouchFrame(e.pointerId, 1);
+      return;
+    }
+
+    if (activeTouchesRef.current.size === 2) {
+      clearLongPress();
+      const pts = Array.from(activeTouchesRef.current.values());
+      pinchRef.current = {
+        lastDist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+        lastMidX: (pts[0].x + pts[1].x) / 2,
+        lastMidY: (pts[0].y + pts[1].y) / 2,
+        wasPinching: false,
+      };
+      return;
+    }
 
     if (activeTouchesRef.current.size === 1 && touchMode === 'direct') {
       const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
       sessionRef.current?.sendMouseMove(x, y);
       clearLongPress();
       longPressTimerRef.current = window.setTimeout(() => {
-        // Long press triggers right-click in direct touch mode
+        // Long press triggers right-click in direct touch mouse mode
         sessionRef.current?.sendMouseButton(2, true, x, y);
         sessionRef.current?.sendMouseButton(2, false, x, y);
         longPressTimerRef.current = null;
@@ -317,13 +402,50 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     const dy = e.clientY - prev.y;
     prev.x = e.clientX;
     prev.y = e.clientY;
+    prev.pressure = e.pressure > 0 ? e.pressure : prev.pressure;
+
+    if (touchMode === 'native') {
+      emitNativeTouchFrame(e.pointerId, 2);
+      return;
+    }
 
     if (Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY) > 8) {
       clearLongPress();
     }
 
     if (activeTouchesRef.current.size === 2) {
-      sessionRef.current?.sendMouseWheel(-dx * 2, -dy * 2);
+      const pts = Array.from(activeTouchesRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const pinch = pinchRef.current;
+      if (pinch && pinch.lastDist > 0) {
+        const distDelta = Math.abs(dist - pinch.lastDist);
+        const panDx = midX - pinch.lastMidX;
+        const panDy = midY - pinch.lastMidY;
+
+        if (distDelta > 1.8 || canvasZoomRef.current > 1.02 || pinch.wasPinching) {
+          const ratio = dist / pinch.lastDist;
+          const nextZoom = Math.min(4, Math.max(1, canvasZoomRef.current * ratio));
+          pinch.wasPinching = true;
+          canvasZoomRef.current = nextZoom;
+          setCanvasZoom(nextZoom);
+          if (nextZoom <= 1.02) {
+            setCanvasPan({ x: 0, y: 0 });
+          } else {
+            setCanvasPan((p) => ({
+              x: Math.max(-viewportSize.w * 1.5, Math.min(viewportSize.w * 1.5, p.x + panDx)),
+              y: Math.max(-viewportSize.h * 1.5, Math.min(viewportSize.h * 1.5, p.y + panDy)),
+            }));
+          }
+        } else {
+          // Parallel two-finger swipe at 1.0x zoom -> remote scroll wheel
+          sessionRef.current?.sendMouseWheel(-panDx * 2, -panDy * 2);
+        }
+        pinch.lastDist = dist;
+        pinch.lastMidX = midX;
+        pinch.lastMidY = midY;
+      }
       return;
     }
 
@@ -345,10 +467,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       return;
     }
 
-    const touchCountBefore = activeTouchesRef.current.size;
     const prev = activeTouchesRef.current.get(e.pointerId);
-    activeTouchesRef.current.delete(e.pointerId);
     if (!prev) return;
+    prev.x = e.clientX;
+    prev.y = e.clientY;
+
+    if (touchMode === 'native') {
+      const phase: 3 | 4 = e.type === 'pointercancel' ? 4 : 3;
+      emitNativeTouchFrame(e.pointerId, phase);
+      activeTouchesRef.current.delete(e.pointerId);
+      return;
+    }
+
+    const touchCountBefore = activeTouchesRef.current.size;
+    const wasPinching = Boolean(pinchRef.current?.wasPinching);
+    activeTouchesRef.current.delete(e.pointerId);
+    if (activeTouchesRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (wasPinching) return;
 
     const moved = Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY);
     const elapsed = Date.now() - prev.startTime;
@@ -484,11 +621,51 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         <button
           type="button"
           className="icon-btn"
-          title={touchMode === 'direct' ? t.touchDirect : t.touchTrackpad}
-          onClick={() => setTouchMode((m) => (m === 'direct' ? 'trackpad' : 'direct'))}
+          style={
+            touchMode === 'native'
+              ? { background: 'var(--md-primary-container)', color: 'var(--md-on-primary-container)' }
+              : undefined
+          }
+          title={
+            touchMode === 'direct'
+              ? t.touchDirect
+              : touchMode === 'native'
+                ? t.touchNative
+                : t.touchTrackpad
+          }
+          onClick={() => {
+            setTouchMode((m) => {
+              if (m === 'native') {
+                sessionRef.current?.sendMultiTouchFrame(currentDisplay, [], true);
+                return 'trackpad';
+              }
+              return m === 'direct' ? 'native' : 'direct';
+            });
+          }}
         >
-          {touchMode === 'direct' ? <Hand size={16} /> : <MousePointer2 size={16} />}
+          {touchMode === 'direct' ? (
+            <Hand size={16} />
+          ) : touchMode === 'native' ? (
+            <Fingerprint size={16} />
+          ) : (
+            <MousePointer2 size={16} />
+          )}
         </button>
+
+        {canvasZoom > 1.02 && (
+          <button
+            type="button"
+            className="gem-chip is-active"
+            style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+            title={t.resetZoom}
+            onClick={() => {
+              setCanvasZoom(1);
+              setCanvasPan({ x: 0, y: 0 });
+            }}
+          >
+            {canvasZoom.toFixed(1)}×
+          </button>
+        )}
 
         <button
           type="button"
@@ -906,7 +1083,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       <canvas
         ref={canvasRef}
         className="remote-canvas"
-        style={{ ...canvasStyle, touchAction: 'none' }}
+        style={{
+          ...canvasStyle,
+          touchAction: 'none',
+          transform:
+            canvasZoom > 1.01
+              ? `translate(${Math.round(canvasPan.x)}px, ${Math.round(canvasPan.y)}px) scale(${canvasZoom})`
+              : undefined,
+          transformOrigin: 'center center',
+        }}
         tabIndex={0}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={handlePointerDown}

@@ -1,4 +1,4 @@
-export type TouchInputMode = 'direct' | 'trackpad';
+export type TouchInputMode = 'direct' | 'native' | 'trackpad';
 
 export interface CustomVideoPolicyPrefs {
   targetBitrateKbps: number;
@@ -54,7 +54,9 @@ export function loadPreferences(): WebClientPreferences {
           ? parsed.autoClipboardSync
           : DEFAULT_PREFS.autoClipboardSync,
       defaultTouchMode:
-        parsed.defaultTouchMode === 'trackpad' ? 'trackpad' : DEFAULT_PREFS.defaultTouchMode,
+        parsed.defaultTouchMode === 'trackpad' || parsed.defaultTouchMode === 'native'
+          ? parsed.defaultTouchMode
+          : DEFAULT_PREFS.defaultTouchMode,
       customVideoPolicy: {
         targetBitrateKbps: Math.max(200, Math.min(100000, Math.round(target))),
         referenceBitrateKbps: Math.max(200, Math.min(target, Math.round(ref))),

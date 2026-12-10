@@ -264,6 +264,8 @@
   justify-content: center;
   z-index: 80;
   overflow: hidden;
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 .remote-canvas {

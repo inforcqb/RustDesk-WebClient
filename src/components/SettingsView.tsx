@@ -141,13 +141,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
           <div style={{ fontWeight: 500 }}>{t.touchModeLabel}</div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
               className={`gem-chip ${preferences.defaultTouchMode === 'direct' ? 'is-active' : ''}`}
               onClick={() => onPreferencesChange({ ...preferences, defaultTouchMode: 'direct' })}
             >
               {t.touchDirect}
+            </button>
+            <button
+              type="button"
+              className={`gem-chip ${preferences.defaultTouchMode === 'native' ? 'is-active' : ''}`}
+              onClick={() => onPreferencesChange({ ...preferences, defaultTouchMode: 'native' })}
+            >
+              {t.touchNative}
             </button>
             <button
               type="button"

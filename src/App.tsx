@@ -68,10 +68,17 @@ const THEME_KEY = 'rwc_theme';
 const TAB_ROUTES: NavTab[] = ['connect', 'online', 'addressbook', 'history', 'settings'];
 
 function parseHashRoute(): { tab?: NavTab; peerId?: string } {
-  const raw = window.location.hash.replace(/^#\/?/, '').split('?')[0].trim();
+  const raw = window.location.hash.replace(/^#\/?/, '').split('?')[0].replace(/^\/+|\/+$/g, '').trim();
   if (!raw) return { tab: 'connect' };
-  if (TAB_ROUTES.includes(raw as NavTab)) {
-    return { tab: raw as NavTab };
+  const lower = raw.toLowerCase();
+  if (TAB_ROUTES.includes(lower as NavTab)) {
+    return { tab: lower as NavTab };
+  }
+  if (raw.startsWith('peer/')) {
+    const peerSeg = raw.slice(5);
+    if (/^[A-Za-z0-9_-]{3,64}$/.test(peerSeg)) {
+      return { peerId: peerSeg };
+    }
   }
   if (/^[A-Za-z0-9_-]{6,64}$/.test(raw)) {
     return { peerId: raw };

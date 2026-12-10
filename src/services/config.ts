@@ -115,9 +115,18 @@ export function buildWsUrl(
   return `${scheme}://${host}${originPort}${path}`;
 }
 
+export const RESERVED_HASH_ROUTES = new Set([
+  'connect',
+  'online',
+  'addressbook',
+  'history',
+  'settings',
+  'admin',
+]);
+
 /**
  * Parses deep-link parameters from /_admin "Web Connect" or shared peer URLs.
- * Supports: ?id=123456, ?share=token, #/123456, #/?id=123456
+ * Supports: ?id=123456, ?share=token, #/123456, #/peer/123456, #/?id=123456
  */
 export function parseLaunchParams(): { id?: string; shareToken?: string; password?: string } {
   const search = new URLSearchParams(window.location.search);
@@ -127,9 +136,20 @@ export function parseLaunchParams(): { id?: string; shareToken?: string; passwor
 
   const hash = window.location.hash.replace(/^#\/?/, '');
   if (hash) {
-    const [hashPath, hashQuery] = hash.split('?');
-    if (!id && hashPath && /^[A-Za-z0-9_-]{6,64}$/.test(hashPath)) {
-      id = hashPath;
+    const [rawPath, hashQuery] = hash.split('?');
+    const hashPath = (rawPath || '').replace(/^\/+|\/+$/g, '');
+    if (!id && hashPath) {
+      if (hashPath.startsWith('peer/')) {
+        const peerSeg = hashPath.slice(5);
+        if (/^[A-Za-z0-9_-]{3,64}$/.test(peerSeg)) {
+          id = peerSeg;
+        }
+      } else if (
+        !RESERVED_HASH_ROUTES.has(hashPath.toLowerCase()) &&
+        /^[A-Za-z0-9_-]{6,64}$/.test(hashPath)
+      ) {
+        id = hashPath;
+      }
     }
     if (hashQuery) {
       const hq = new URLSearchParams(hashQuery);
