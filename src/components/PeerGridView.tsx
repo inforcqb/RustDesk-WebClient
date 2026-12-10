@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Monitor, RefreshCw, Search, Shield, User } from 'lucide-react';
 import type { PeerItem, UserProfile } from '@/types';
+import type { I18nKey } from '@/i18n';
 
 interface PeerGridViewProps {
+  t: Record<I18nKey, string>;
   mode: 'online' | 'addressbook';
   user: UserProfile | null;
   peers: PeerItem[];
@@ -14,6 +16,7 @@ interface PeerGridViewProps {
 }
 
 export const PeerGridView: React.FC<PeerGridViewProps> = ({
+  t,
   mode,
   user,
   peers,
@@ -48,14 +51,10 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
     return (
       <div className="empty-state">
         <Monitor size={32} />
-        <h3>{mode === 'online' ? '登录后查看在线客户端' : '登录后查看地址簿'}</h3>
-        <p>
-          {mode === 'online'
-            ? '管理员可查看 RustDesk API 全部在线客户端，普通用户可查看自己账号下的设备。'
-            : '地址簿与在线客户端、本地连接历史相互独立，不会混淆。'}
-        </p>
+        <h3>{mode === 'online' ? t.loginForOnline : t.loginForAb}</h3>
+        <p>{mode === 'online' ? t.loginForOnlineHint : t.loginForAbHint}</p>
         <button type="button" className="btn-primary" onClick={onOpenLogin}>
-          登录账号
+          {t.loginAccount}
         </button>
       </div>
     );
@@ -65,11 +64,11 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
     <section>
       <div className="page-header">
         <div className="page-title-group">
-          <h2>{mode === 'online' ? '在线客户端' : '地址簿'}</h2>
+          <h2>{mode === 'online' ? t.navOnline : t.navAddressBook}</h2>
           {mode === 'online' && (
             <span className={`status-pill ${user.isAdmin ? 'is-webrtc' : ''}`}>
               {user.isAdmin ? <Shield size={12} /> : <User size={12} />}
-              {user.isAdmin ? '管理员 · 全部客户端' : '我的账号设备'}
+              {user.isAdmin ? t.adminAllPeers : t.myAccountPeers}
             </span>
           )}
         </div>
@@ -81,12 +80,12 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索 ID / 主机名 / 备注"
+              placeholder={t.searchPeers}
             />
           </div>
           <button type="button" className="btn-tonal" onClick={onRefresh} disabled={loading}>
             <RefreshCw size={15} />
-            <span>{loading ? '刷新中...' : '刷新'}</span>
+            <span>{loading ? t.refreshing : t.refresh}</span>
           </button>
         </div>
       </div>
@@ -98,14 +97,14 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
             className={`gem-chip ${onlyOnline ? 'is-active' : ''}`}
             onClick={() => setOnlyOnline(true)}
           >
-            仅看在线 ({peers.filter((p) => p.online).length})
+            {`${t.onlyOnline} (${peers.filter((p) => p.online).length})`}
           </button>
           <button
             type="button"
             className={`gem-chip ${!onlyOnline ? 'is-active' : ''}`}
             onClick={() => setOnlyOnline(false)}
           >
-            全部 ({peers.length})
+            {`${t.all} (${peers.length})`}
           </button>
         </div>
       )}
@@ -117,7 +116,7 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
             className={`gem-chip ${selectedTag === '' ? 'is-active' : ''}`}
             onClick={() => setSelectedTag('')}
           >
-            全部标签
+            {t.allTags}
           </button>
           {tags.map((tag) => (
             <button
@@ -135,8 +134,8 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
       {filtered.length === 0 ? (
         <div className="empty-state">
           <Monitor size={30} />
-          <h3>暂无匹配设备</h3>
-          <p>{loading ? '正在从服务器同步设备列表...' : '尝试切换筛选条件或点击右上角刷新。'}</p>
+          <h3>{t.noMatchingPeers}</h3>
+          <p>{t.noMatchingPeersHint}</p>
         </div>
       ) : (
         <div className="peer-grid">
@@ -149,7 +148,7 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
                 </div>
                 <span className={`status-pill ${peer.online ? 'is-online' : ''}`}>
                   <span className={`status-dot ${peer.online ? 'is-online' : 'is-offline'}`} />
-                  {peer.online ? '在线' : '离线'}
+                  {peer.online ? t.online : t.offline}
                 </span>
               </div>
 
@@ -170,7 +169,7 @@ export const PeerGridView: React.FC<PeerGridViewProps> = ({
                   style={{ height: 34, padding: '0 14px', fontSize: 13 }}
                   onClick={() => onConnect(peer.id, peer.alias || peer.hostname)}
                 >
-                  连接
+                  {t.connect}
                 </button>
               </div>
             </div>

@@ -1,4 +1,12 @@
-import type { ActiveRouteKind, ConnectTarget, ServerConfig, SessionMetrics } from '@/types';
+import type {
+  ActiveRouteKind,
+  CodecPreference,
+  ConnectTarget,
+  QualityPreset,
+  RemoteClipboardPayload,
+  ServerConfig,
+  SessionMetrics,
+} from '@/types';
 import { buildWsUrl } from '@/services/config';
 import {
   decodeIdPk,
@@ -13,24 +21,44 @@ import {
   openSignedBytes,
   SodiumEncryptor,
 } from './crypto';
-import { WebCodecsRenderer, type VideoCodecKind } from './mediaDecoder';
+import { CTRL_ALT_DEL_CONTROL_KEY, type RustDeskKeyPayload } from './keymap';
+import {
+  probeSupportedVideoCodecs,
+  type SupportedVideoCodecs,
+  type VideoCodecKind,
+  WebCodecsAudioPlayer,
+  WebCodecsRenderer,
+} from './mediaDecoder';
 import { BrowserWebRtcTransport } from './webrtcTransport';
 
 export interface DisplaySummary {
   index: number;
   name: string;
+  x: number;
+  y: number;
   width: number;
   height: number;
 }
 
+export interface AuthPromptState {
+  mode: 'both' | 'click-only';
+  error?: string;
+}
+
 export interface SessionCallbacks {
   onStatus: (status: string, route: ActiveRouteKind) => void;
-  onPeerInfo: (info: { hostname: string; username: string; displays: DisplaySummary[]; currentDisplay: number }) => void;
-  onPasswordRequired: (hint?: string) => void;
+  onPeerInfo: (info: {
+    hostname: string;
+    username: string;
+    displays: DisplaySummary[];
+    currentDisplay: number;
+  }) => void;
+  onAuthState: (state: AuthPromptState | null) => void;
+  onFrameSize: (width: number, height: number) => void;
   onMetrics: (metrics: SessionMetrics) => void;
-  onClipboard: (text: string) => void;
+  onClipboard: (payload: RemoteClipboardPayload) => void;
   onError: (message: string) => void;
-  onClosed: (reason: string) => void;
+  onClosed: (reason: string, remoteInitiated: boolean) => void;
 }
 
 const WEBRTC_RACE_TIMEOUT_MS = 4500;
@@ -50,6 +78,13 @@ export class RustDeskWebSession {
   private routeKind: ActiveRouteKind = 'connecting';
   private encryptor: SodiumEncryptor | null = null;
   private renderer: WebCodecsRenderer;
+  private audioPlayer: WebCodecsAudioPlayer;
+  private supportedCodecs: SupportedVideoCodecs = {
+    h264: true,
+    h265: false,
+    av1: false,
+    vp9: false,
+  };
 
   private relayHost = '';
   private fallbackTimer: number | null = null;
@@ -59,15 +94,28 @@ export class RustDeskWebSession {
   private pendingHash: { salt: string; challenge: string } | null = null;
   private peerHostname = '';
   private closed = false;
+  private localClosing = false;
 
   constructor(
     private readonly target: ConnectTarget,
     private readonly serverConfig: ServerConfig,
     private readonly authToken: string,
+    private readonly clientDisplayName: string,
     canvas: HTMLCanvasElement,
     private readonly callbacks: SessionCallbacks,
   ) {
-    this.renderer = new WebCodecsRenderer(canvas);
+    this.renderer = new WebCodecsRenderer(canvas, (w, h) => {
+      this.callbacks.onFrameSize(w, h);
+    });
+    this.audioPlayer = new WebCodecsAudioPlayer();
+  }
+
+  unlockAudio(): void {
+    this.audioPlayer.unlock();
+  }
+
+  setAudioMuted(muted: boolean): void {
+    this.audioPlayer.setMuted(muted);
   }
 
   async start(): Promise<void> {
@@ -83,6 +131,8 @@ export class RustDeskWebSession {
       }
       return;
     }
+
+    this.supportedCodecs = await probeSupportedVideoCodecs();
 
     const sigUrl = buildWsUrl(this.serverConfig.idServer, 'id', this.serverConfig);
     this.callbacks.onStatus(`正在连接信令服务器 ${sigUrl}...`, 'connecting');
@@ -104,7 +154,6 @@ export class RustDeskWebSession {
       if (this.closed || !(evt.data instanceof ArrayBuffer)) return;
       const raw = new Uint8Array(evt.data);
       if (raw.length === 0) {
-        // Respond to hbbs 15s empty-frame heartbeat
         ws.send(new Uint8Array(0));
         return;
       }
@@ -128,6 +177,18 @@ export class RustDeskWebSession {
     }, 1000);
   }
 
+  private buildSupportedDecoding(prefer: CodecPreference = 'auto'): Record<string, any> {
+    const c = this.supportedCodecs;
+    const enableAll = prefer === 'auto';
+    return {
+      ability_vp9: c.vp9 && (enableAll || prefer === 'vp9') ? 1 : 0,
+      ability_h264: c.h264 && (enableAll || prefer === 'h264') ? 1 : 0,
+      ability_h265: c.h265 && (enableAll || prefer === 'h265') ? 1 : 0,
+      ability_av1: c.av1 && (enableAll || prefer === 'av1') ? 1 : 0,
+      prefer_h264: prefer === 'h264',
+    };
+  }
+
   private async sendPunchHoleRequest(): Promise<void> {
     let webrtcOffer = '';
     const tryWebRtc = this.target.transport !== 'ws' && typeof RTCPeerConnection !== 'undefined';
@@ -141,7 +202,9 @@ export class RustDeskWebSession {
           this.activeTransport = 'webrtc';
           this.routeKind = route;
           this.callbacks.onStatus(
-            route === 'webrtc-p2p' ? 'WebRTC P2P 直连已建立，正在握手...' : 'WebRTC TURN 已建立，正在握手...',
+            route === 'webrtc-p2p'
+              ? 'WebRTC P2P 直连已建立，正在握手...'
+              : 'WebRTC TURN 已建立，正在握手...',
             route,
           );
         },
@@ -163,7 +226,7 @@ export class RustDeskWebSession {
         },
         onClose: (reason) => {
           if (this.activeTransport === 'webrtc') {
-            this.close(reason);
+            this.close(reason, !this.localClosing);
           }
         },
       });
@@ -175,9 +238,9 @@ export class RustDeskWebSession {
     const req = encodeRendezvous({
       punch_hole_request: {
         id: this.target.id,
-        nat_type: 2, // SYMMETRIC (browser cannot do raw UDP punch; relies on WebRTC ICE or WSS relay)
+        nat_type: 2,
         licence_key: this.serverConfig.key || undefined,
-        conn_type: 0, // DEFAULT_CONN
+        conn_type: 0,
         token: this.authToken || undefined,
         version: '1.5.5',
         force_relay: this.target.transport === 'ws',
@@ -207,7 +270,12 @@ export class RustDeskWebSession {
         this.fail(failureMap[phr.failure] || `连接失败 (code=${phr.failure})`);
         return;
       }
-      if (phr.failure === 0 && !phr.relay_server && !phr.webrtc_sdp_answer && !phr.socket_addr?.length) {
+      if (
+        phr.failure === 0 &&
+        !phr.relay_server &&
+        !phr.webrtc_sdp_answer &&
+        !phr.socket_addr?.length
+      ) {
         this.fail('目标设备 ID 不存在');
         return;
       }
@@ -225,7 +293,6 @@ export class RustDeskWebSession {
         return;
       }
 
-      // No WebRTC answer returned (e.g. older peer or forced WS): fall back immediately to WSS relay
       if (this.target.transport === 'webrtc') {
         this.fail('对端未返回 WebRTC Answer（可能版本过旧或禁用了 WebRTC）');
         return;
@@ -243,7 +310,12 @@ export class RustDeskWebSession {
       if (rr.relay_server) {
         this.relayHost = String(rr.relay_server);
       }
-      if (rr.webrtc_sdp_answer && this.webrtc && this.activeTransport === 'none' && this.target.transport !== 'ws') {
+      if (
+        rr.webrtc_sdp_answer &&
+        this.webrtc &&
+        this.activeTransport === 'none' &&
+        this.target.transport !== 'ws'
+      ) {
         this.callbacks.onStatus('收到对端 WebRTC Answer，正在尝试 P2P 直连...', 'connecting');
         await this.webrtc.applyAnswerEndpoint(String(rr.webrtc_sdp_answer));
         if (this.target.transport === 'auto') {
@@ -252,7 +324,10 @@ export class RustDeskWebSession {
         return;
       }
       if (rr.uuid && this.activeTransport === 'none') {
-        this.connectWssRelay(String(rr.uuid), this.relayHost || this.serverConfig.relayServer || this.serverConfig.idServer);
+        this.connectWssRelay(
+          String(rr.uuid),
+          this.relayHost || this.serverConfig.relayServer || this.serverConfig.idServer,
+        );
       }
       return;
     }
@@ -281,7 +356,8 @@ export class RustDeskWebSession {
   private requestWssRelay(): void {
     if (this.closed || !this.sigWs || this.sigWs.readyState !== WebSocket.OPEN) return;
     const uuid = generateUuid();
-    const relayServer = this.relayHost || this.serverConfig.relayServer || this.serverConfig.idServer;
+    const relayServer =
+      this.relayHost || this.serverConfig.relayServer || this.serverConfig.idServer;
     const req = encodeRendezvous({
       request_relay: {
         id: this.target.id,
@@ -313,7 +389,6 @@ export class RustDeskWebSession {
         ws.close();
         return;
       }
-      // Close aborted WebRTC attempt
       this.webrtc?.close();
       this.webrtc = null;
       this.activeTransport = 'ws';
@@ -330,7 +405,8 @@ export class RustDeskWebSession {
     };
 
     ws.onmessage = (evt) => {
-      if (this.closed || this.activeTransport !== 'ws' || !(evt.data instanceof ArrayBuffer)) return;
+      if (this.closed || this.activeTransport !== 'ws' || !(evt.data instanceof ArrayBuffer))
+        return;
       void this.handleMediaBytes(new Uint8Array(evt.data));
     };
 
@@ -342,7 +418,7 @@ export class RustDeskWebSession {
 
     ws.onclose = () => {
       if (!this.closed && this.activeTransport === 'ws') {
-        this.close('WSS 中继连接已断开');
+        this.close('WSS 中继连接已断开', !this.localClosing);
       }
     };
   }
@@ -350,11 +426,14 @@ export class RustDeskWebSession {
   private sendMediaMessage(payload: Record<string, any>): void {
     const plain = encodeMessage(payload);
     if (this.activeTransport === 'webrtc' && this.webrtc) {
-      // WebRTC DataChannel is already DTLS-encrypted
       this.webrtc.send(plain);
       return;
     }
-    if (this.activeTransport === 'ws' && this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
+    if (
+      this.activeTransport === 'ws' &&
+      this.relayWs &&
+      this.relayWs.readyState === WebSocket.OPEN
+    ) {
       const wire = this.encryptor ? this.encryptor.encrypt(plain) : plain;
       this.relayWs.send(wire);
     }
@@ -394,7 +473,10 @@ export class RustDeskWebSession {
       if (this.target.password) {
         await this.submitPassword(this.target.password);
       } else {
-        this.callbacks.onPasswordRequired('请输入目标设备访问密码');
+        // Send an empty-password LoginRequest immediately so the controlled peer launches its
+        // Connection Manager (CM) popup for manual acceptance (matching desktop RustDesk).
+        this.sendLoginRequest(new Uint8Array(0));
+        this.callbacks.onAuthState({ mode: 'both' });
       }
       return;
     }
@@ -402,11 +484,18 @@ export class RustDeskWebSession {
     if (msg.login_response) {
       const lr = msg.login_response;
       if (lr.error) {
-        if (String(lr.error).toLowerCase().includes('password') || String(lr.error).includes('密码')) {
-          this.callbacks.onPasswordRequired(String(lr.error));
-        } else {
-          this.fail(String(lr.error));
+        const errStr = String(lr.error);
+        const lower = errStr.toLowerCase();
+        if (lower.includes('no password access')) {
+          // Click-only approval mode: disable password input and stay connected waiting for PeerInfo.
+          this.callbacks.onAuthState({ mode: 'click-only' });
+          return;
         }
+        if (lower.includes('password') || errStr.includes('密码')) {
+          this.callbacks.onAuthState({ mode: 'both', error: errStr });
+          return;
+        }
+        this.fail(errStr);
         return;
       }
       if (lr.peer_info) {
@@ -416,10 +505,13 @@ export class RustDeskWebSession {
           ? pi.displays.map((d: any, idx: number) => ({
               index: idx,
               name: String(d.name || `Display ${idx + 1}`),
+              x: Number(d.x || 0),
+              y: Number(d.y || 0),
               width: Number(d.width || 0),
               height: Number(d.height || 0),
             }))
           : [];
+        this.callbacks.onAuthState(null);
         this.callbacks.onPeerInfo({
           hostname: this.peerHostname,
           username: String(pi.username || ''),
@@ -436,9 +528,37 @@ export class RustDeskWebSession {
       return;
     }
 
+    if (msg.audio_frame && msg.audio_frame.data instanceof Uint8Array) {
+      this.audioPlayer.feedOpus(msg.audio_frame.data, performance.now() * 1000);
+      return;
+    }
+
     if (msg.clipboard && msg.clipboard.content instanceof Uint8Array) {
-      const text = new TextDecoder().decode(msg.clipboard.content);
-      this.callbacks.onClipboard(text);
+      const fmt = Number(msg.clipboard.format || 0);
+      // ClipboardFormat: 0 = Text, 3 = ImagePng
+      if (fmt === 3) {
+        const bytes = new Uint8Array(msg.clipboard.content);
+        const blob = new Blob([bytes], { type: 'image/png' });
+        const url = URL.createObjectURL(blob);
+        this.callbacks.onClipboard({
+          kind: 'image',
+          imageUrl: url,
+          imageBytes: bytes,
+          updatedAt: Date.now(),
+        });
+      } else {
+        const text = new TextDecoder().decode(msg.clipboard.content);
+        this.callbacks.onClipboard({
+          kind: 'text',
+          text,
+          updatedAt: Date.now(),
+        });
+      }
+      return;
+    }
+
+    if (msg.misc?.close_reason) {
+      this.close(String(msg.misc.close_reason), true);
       return;
     }
 
@@ -464,8 +584,9 @@ export class RustDeskWebSession {
     const opened = await openSignedBytes(signedBytes, this.serverConfig.key);
     const idPk = decodeIdPk(opened);
     if (this.activeTransport === 'ws' && idPk.pk.length > 0) {
-      const { asymmetricValue, symmetricValue, encryptor } = await createSessionKeyHandshake(idPk.pk);
-      // Send PublicKey in plaintext first, then activate NaCl secretbox for subsequent frames
+      const { asymmetricValue, symmetricValue, encryptor } = await createSessionKeyHandshake(
+        idPk.pk,
+      );
       const pkMsg = encodeMessage({
         public_key: {
           asymmetric_value: asymmetricValue,
@@ -475,7 +596,6 @@ export class RustDeskWebSession {
       this.relayWs?.send(pkMsg);
       this.encryptor = encryptor;
     } else if (this.activeTransport === 'webrtc') {
-      // WebRTC DTLS already encrypts; reply with empty PublicKey to advance peer state machine
       this.sendMediaMessage({
         public_key: {
           asymmetric_value: new Uint8Array(0),
@@ -485,6 +605,22 @@ export class RustDeskWebSession {
     }
   }
 
+  private sendLoginRequest(passwordBytes: Uint8Array): void {
+    this.sendMediaMessage({
+      login_request: {
+        username: this.target.id,
+        password: passwordBytes,
+        my_id: 'webclient2',
+        my_name: this.clientDisplayName,
+        my_platform: 'Web',
+        option: {
+          supported_decoding: this.buildSupportedDecoding('auto'),
+        },
+        version: '1.5.5',
+      },
+    });
+  }
+
   async submitPassword(password: string): Promise<void> {
     if (!this.pendingHash) return;
     const hashed = await computeRustDeskPasswordHash(
@@ -492,22 +628,31 @@ export class RustDeskWebSession {
       this.pendingHash.salt,
       this.pendingHash.challenge,
     );
+    this.sendLoginRequest(hashed);
+  }
+
+  setCodecPreference(prefer: CodecPreference): void {
     this.sendMediaMessage({
-      login_request: {
-        username: this.target.id,
-        password: hashed,
-        my_id: 'webclient2',
-        my_name: 'RustDesk WebClient',
+      misc: {
         option: {
-          supported_decoding: {
-            ability_vp9: 1,
-            ability_h264: 1,
-            ability_h265: 1,
-            ability_av1: 1,
-            prefer_h264: true,
-          },
+          supported_decoding: this.buildSupportedDecoding(prefer),
         },
-        version: '1.5.5',
+      },
+    });
+    this.requestRefresh();
+  }
+
+  setQualityPreset(preset: QualityPreset): void {
+    const map: Record<QualityPreset, number> = {
+      best: 2,
+      balanced: 3,
+      low: 4,
+    };
+    this.sendMediaMessage({
+      misc: {
+        option: {
+          image_quality: map[preset],
+        },
       },
     });
   }
@@ -536,8 +681,14 @@ export class RustDeskWebSession {
     });
   }
 
+  sendMouseMoveRelative(dx: number, dy: number): void {
+    // MouseEvent type 5 = move_relative in RustDesk
+    this.sendMediaMessage({
+      mouse_event: { mask: 5, x: Math.round(dx), y: Math.round(dy) },
+    });
+  }
+
   sendMouseButton(button: number, down: boolean, x: number, y: number): void {
-    // RustDesk MouseEvent mask: (buttonFlag << 3) | (down ? 1 : 2)
     const btnFlag = button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : 1;
     const mask = (btnFlag << 3) | (down ? 1 : 2);
     this.sendMediaMessage({
@@ -546,31 +697,68 @@ export class RustDeskWebSession {
   }
 
   sendMouseWheel(deltaX: number, deltaY: number): void {
-    const mask = 3; // wheel event
     this.sendMediaMessage({
       mouse_event: {
-        mask,
+        mask: 3,
         x: Math.round(-deltaX / 40),
         y: Math.round(-deltaY / 40),
       },
     });
   }
 
-  sendKey(chr: number, down: boolean): void {
+  sendKeyPayload(payload: RustDeskKeyPayload, down: boolean): void {
     this.sendMediaMessage({
       key_event: {
         down,
         press: false,
-        chr,
+        ...payload,
       },
     });
   }
 
-  sendClipboard(text: string): void {
+  sendCtrlAltDel(): void {
+    this.sendMediaMessage({
+      key_event: {
+        down: true,
+        press: true,
+        control_key: CTRL_ALT_DEL_CONTROL_KEY,
+      },
+    });
+  }
+
+  typeUnicodeText(text: string): void {
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp === undefined) continue;
+      if (cp === 0x0a) {
+        this.sendKeyPayload({ control_key: 27 }, true);
+        this.sendKeyPayload({ control_key: 27 }, false);
+      } else if (cp >= 0x20 && cp <= 0x7e) {
+        this.sendKeyPayload({ chr: cp }, true);
+        this.sendKeyPayload({ chr: cp }, false);
+      } else {
+        this.sendKeyPayload({ unicode: cp }, true);
+        this.sendKeyPayload({ unicode: cp }, false);
+      }
+    }
+  }
+
+  sendClipboardText(text: string): void {
     this.sendMediaMessage({
       clipboard: {
         compress: false,
+        format: 0,
         content: new TextEncoder().encode(text),
+      },
+    });
+  }
+
+  sendClipboardImagePng(pngBytes: Uint8Array): void {
+    this.sendMediaMessage({
+      clipboard: {
+        compress: false,
+        format: 3, // ImagePng
+        content: pngBytes,
       },
     });
   }
@@ -619,18 +807,22 @@ export class RustDeskWebSession {
 
   private fail(message: string): void {
     this.callbacks.onError(message);
-    this.close(message);
+    this.close(message, true);
   }
 
-  close(reason = '会话已结束'): void {
+  close(reason = '会话已结束', remoteInitiated = false): void {
     if (this.closed) return;
     this.closed = true;
+    if (!remoteInitiated) {
+      this.localClosing = true;
+    }
     this.clearFallbackTimer();
     if (this.metricsTimer !== null) {
       window.clearInterval(this.metricsTimer);
       this.metricsTimer = null;
     }
     this.renderer.close();
+    this.audioPlayer.close();
     this.webrtc?.close();
     try {
       this.sigWs?.close();
@@ -638,6 +830,6 @@ export class RustDeskWebSession {
     try {
       this.relayWs?.close();
     } catch {}
-    this.callbacks.onClosed(reason);
+    this.callbacks.onClosed(reason, remoteInitiated);
   }
 }

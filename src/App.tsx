@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
   Clock,
@@ -8,7 +8,7 @@ import {
   Monitor,
   Moon,
   RefreshCw,
-  Server,
+  Settings,
   Sun,
   Zap,
 } from 'lucide-react';
@@ -24,10 +24,22 @@ import type {
   UserProfile,
 } from '@/types';
 import {
+  getDictionary,
+  getSavedLocaleSetting,
+  type LocaleSetting,
+  resolveLocale,
+  saveLocaleSetting,
+} from '@/i18n';
+import {
   getInitialServerConfig,
   parseLaunchParams,
   saveServerConfig,
 } from '@/services/config';
+import {
+  loadPreferences,
+  savePreferences,
+  type WebClientPreferences,
+} from '@/services/preferences';
 import {
   fetchAddressBookPeers,
   fetchOnlinePeers,
@@ -47,21 +59,49 @@ import {
 import { ConnectHero } from '@/components/ConnectHero';
 import { PeerGridView } from '@/components/PeerGridView';
 import { HistoryView } from '@/components/HistoryView';
+import { SettingsView } from '@/components/SettingsView';
 import { RemoteSessionView } from '@/components/RemoteSessionView';
 import { LoginDialog } from '@/components/LoginDialog';
 import { ServerConfigDialog } from '@/components/ServerConfigDialog';
 
 const THEME_KEY = 'rwc_theme';
+const TAB_ROUTES: NavTab[] = ['connect', 'online', 'addressbook', 'history', 'settings'];
+
+function parseHashRoute(): { tab?: NavTab; peerId?: string } {
+  const raw = window.location.hash.replace(/^#\/?/, '').split('?')[0].trim();
+  if (!raw) return { tab: 'connect' };
+  if (TAB_ROUTES.includes(raw as NavTab)) {
+    return { tab: raw as NavTab };
+  }
+  if (/^[A-Za-z0-9_-]{6,64}$/.test(raw)) {
+    return { peerId: raw };
+  }
+  return { tab: 'connect' };
+}
+
+function pushHash(route: string): void {
+  const next = `#/${route.replace(/^\/+/, '')}`;
+  if (window.location.hash !== next) {
+    window.location.hash = next;
+  }
+}
 
 export const App: React.FC = () => {
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem(THEME_KEY);
-    return saved === 'light' ? 'light' : 'dark';
-  });
-  const [railCollapsed, setRailCollapsed] = useState(false);
-  const [activeTab, setActiveTab] = useState<NavTab>('connect');
-  const [transport, setTransport] = useState<TransportPreference>('auto');
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark',
+  );
+  const [localeSetting, setLocaleSetting] = useState<LocaleSetting>(() => getSavedLocaleSetting());
+  const resolvedLocale = useMemo(() => resolveLocale(localeSetting), [localeSetting]);
+  const t = useMemo(() => getDictionary(resolvedLocale), [resolvedLocale]);
 
+  const [preferences, setPreferences] = useState<WebClientPreferences>(() => loadPreferences());
+  const [railCollapsed, setRailCollapsed] = useState(false);
+
+  const initialRoute = useMemo(() => parseHashRoute(), []);
+  const [activeTab, setActiveTab] = useState<NavTab>(initialRoute.tab || 'connect');
+  const lastTabRef = useRef<NavTab>(initialRoute.tab || 'connect');
+
+  const [transport, setTransport] = useState<TransportPreference>('auto');
   const [user, setUser] = useState<UserProfile | null>(() => getStoredUser());
   const [serverConfig, setServerConfig] = useState<ServerConfig>(() => getInitialServerConfig());
 
@@ -80,8 +120,9 @@ export const App: React.FC = () => {
     const root = document.documentElement;
     root.setAttribute('data-theme', theme);
     root.classList.toggle('dark', theme === 'dark');
+    root.setAttribute('lang', resolvedLocale);
     localStorage.setItem(THEME_KEY, theme);
-  }, [theme]);
+  }, [theme, resolvedLocale]);
 
   const loadAccountData = useCallback(async (activeUser: UserProfile) => {
     setLoadingPeers(true);
@@ -102,7 +143,46 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Sync login session on boot & handle /_admin "Web Connect" or shared peer deep links
+  const navigateTab = useCallback((tab: NavTab) => {
+    lastTabRef.current = tab;
+    setActiveTab(tab);
+    setActiveTarget(null);
+    pushHash(tab);
+  }, []);
+
+  const startConnect = useCallback(
+    (id: string, alias?: string, overrideTransport?: TransportPreference) => {
+      const nextHistory = recordLocalHistory({ id, alias });
+      setHistory(nextHistory);
+      setActiveTarget({
+        id,
+        alias,
+        transport: overrideTransport || transport,
+      });
+      pushHash(id);
+    },
+    [transport],
+  );
+
+  // Sync browser Back / Forward via hashchange
+  useEffect(() => {
+    const onHashChange = () => {
+      const parsed = parseHashRoute();
+      if (parsed.peerId) {
+        setActiveTarget((prev) =>
+          prev?.id === parsed.peerId ? prev : { id: parsed.peerId!, transport },
+        );
+      } else if (parsed.tab) {
+        lastTabRef.current = parsed.tab;
+        setActiveTab(parsed.tab);
+        setActiveTarget(null);
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [transport]);
+
+  // Boot auth & deep link launch (?id=, ?share=, #/<ID>)
   useEffect(() => {
     const init = async () => {
       const token = getStoredToken();
@@ -130,6 +210,7 @@ export const App: React.FC = () => {
             shareToken: launch.shareToken,
             transport: 'auto',
           });
+          pushHash(shared.id);
         } catch {
           // ignore expired share token
         }
@@ -139,20 +220,25 @@ export const App: React.FC = () => {
           password: launch.password,
           transport: 'auto',
         });
+        pushHash(launch.id);
+      } else if (!window.location.hash) {
+        pushHash('connect');
       }
     };
     void init();
   }, [loadAccountData]);
 
-  const startConnect = (id: string, alias?: string) => {
-    const nextHistory = recordLocalHistory({ id, alias });
-    setHistory(nextHistory);
-    setActiveTarget({
-      id,
-      alias,
-      transport,
-    });
-  };
+  const handleExitSession = useCallback(() => {
+    setActiveTarget(null);
+    // Clean URL hash back to the previous workspace tab so refresh does not auto-reconnect
+    const backTab = lastTabRef.current || 'connect';
+    setActiveTab(backTab);
+    if (window.location.search) {
+      window.history.replaceState(null, '', `${window.location.pathname}#/${backTab}`);
+    } else {
+      pushHash(backTab);
+    }
+  }, []);
 
   const handleRouteResolved = (route: ActiveRouteKind, hostname?: string) => {
     if (!activeTarget) return;
@@ -175,33 +261,41 @@ export const App: React.FC = () => {
     setAbTags([]);
   };
 
+  const clientDisplayName = useMemo(() => {
+    const rawName = user?.name?.trim();
+    if (!rawName) return 'RustDesk WebClient';
+    return preferences.appendWebClientSuffix ? `${rawName} - RustDesk WebClient` : rawName;
+  }, [user?.name, preferences.appendWebClientSuffix]);
+
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; badge?: number }> = [
-    { id: 'connect', label: '快速连接', icon: <Zap size={18} /> },
+    { id: 'connect', label: t.navConnect, icon: <Zap size={18} /> },
     {
       id: 'online',
-      label: '在线客户端',
+      label: t.navOnline,
       icon: <Monitor size={18} />,
       badge: user ? onlinePeers.filter((p) => p.online).length : undefined,
     },
     {
       id: 'addressbook',
-      label: '地址簿',
+      label: t.navAddressBook,
       icon: <BookMarked size={18} />,
       badge: user ? abPeers.length : undefined,
     },
     {
       id: 'history',
-      label: '连接历史',
+      label: t.navHistory,
       icon: <Clock size={18} />,
       badge: history.length > 0 ? history.length : undefined,
     },
+    { id: 'settings', label: t.navSettings, icon: <Settings size={18} /> },
   ];
 
   const pageTitleMap: Record<NavTab, string> = {
-    connect: '快速连接',
-    online: '在线客户端',
-    addressbook: '地址簿',
-    history: '连接历史',
+    connect: t.navConnect,
+    online: t.navOnline,
+    addressbook: t.navAddressBook,
+    history: t.navHistory,
+    settings: t.navSettings,
   };
 
   return (
@@ -211,7 +305,6 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="rail-toggle-btn"
-            title={railCollapsed ? '展开导航' : '收起导航'}
             onClick={() => setRailCollapsed((c) => !c)}
           >
             <Menu size={20} />
@@ -220,14 +313,14 @@ export const App: React.FC = () => {
         </div>
 
         <nav className="rail-nav">
-          <div className="rail-section-label">工作台</div>
+          <div className="rail-section-label">{t.navWorkspace}</div>
           {navItems.map((item) => (
             <button
               key={item.id}
               type="button"
               className={`rail-nav-item ${activeTab === item.id ? 'is-active' : ''}`}
               title={item.label}
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => navigateTab(item.id)}
             >
               {item.icon}
               <span className="rail-label">{item.label}</span>
@@ -239,18 +332,9 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="rail-footer">
-          <button
-            type="button"
-            className="rail-nav-item"
-            title="服务器设置"
-            onClick={() => setShowServerCfg(true)}
-          >
-            <Server size={18} />
-            <span className="rail-label">服务器设置</span>
-          </button>
-          <a className="rail-nav-item" href="/_admin/" title="返回管理后台">
+          <a className="rail-nav-item" href="/_admin/" title={t.navAdmin}>
             <Monitor size={18} />
-            <span className="rail-label">管理后台</span>
+            <span className="rail-label">{t.navAdmin}</span>
           </a>
         </div>
       </aside>
@@ -266,7 +350,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className="icon-btn"
-                title="刷新设备数据"
+                title={t.refresh}
                 onClick={() => void loadAccountData(user)}
               >
                 <RefreshCw size={18} />
@@ -276,8 +360,8 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="icon-btn"
-              title={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
-              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title={theme === 'dark' ? t.themeLight : t.themeDark}
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
             >
               {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
             </button>
@@ -288,7 +372,7 @@ export const App: React.FC = () => {
                 className="btn-tonal"
                 style={{ height: 36, padding: '0 14px', fontSize: 13.5 }}
                 onClick={() => void handleLogout()}
-                title="点击退出登录"
+                title={t.logout}
               >
                 <span>{user.name}</span>
                 <LogOut size={14} />
@@ -301,7 +385,7 @@ export const App: React.FC = () => {
                 onClick={() => setShowLogin(true)}
               >
                 <LogIn size={14} />
-                <span>登录</span>
+                <span>{t.login}</span>
               </button>
             )}
           </div>
@@ -310,46 +394,70 @@ export const App: React.FC = () => {
         <main className="app-main">
           {activeTab === 'connect' && (
             <ConnectHero
+              t={t}
               serverConfig={serverConfig}
               recentHistory={history}
               transport={transport}
               onTransportChange={setTransport}
-              onConnect={startConnect}
+              onConnect={(id, alias) => startConnect(id, alias)}
               onOpenServerConfig={() => setShowServerCfg(true)}
             />
           )}
 
           {activeTab === 'online' && (
             <PeerGridView
+              t={t}
               mode="online"
               user={user}
               peers={onlinePeers}
               loading={loadingPeers}
               onRefresh={() => user && void loadAccountData(user)}
-              onConnect={startConnect}
+              onConnect={(id, alias) => startConnect(id, alias)}
               onOpenLogin={() => setShowLogin(true)}
             />
           )}
 
           {activeTab === 'addressbook' && (
             <PeerGridView
+              t={t}
               mode="addressbook"
               user={user}
               peers={abPeers}
               tags={abTags}
               loading={loadingPeers}
               onRefresh={() => user && void loadAccountData(user)}
-              onConnect={startConnect}
+              onConnect={(id, alias) => startConnect(id, alias)}
               onOpenLogin={() => setShowLogin(true)}
             />
           )}
 
           {activeTab === 'history' && (
             <HistoryView
+              t={t}
               entries={history}
-              onConnect={startConnect}
+              onConnect={(id, alias) => startConnect(id, alias)}
               onRemove={(id) => setHistory(removeLocalHistoryItem(id))}
               onClearAll={() => setHistory(clearLocalHistory())}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsView
+              t={t}
+              theme={theme}
+              onThemeChange={setTheme}
+              localeSetting={localeSetting}
+              onLocaleSettingChange={(next) => {
+                setLocaleSetting(next);
+                saveLocaleSetting(next);
+              }}
+              preferences={preferences}
+              onPreferencesChange={(next) => {
+                setPreferences(next);
+                savePreferences(next);
+              }}
+              serverConfig={serverConfig}
+              onOpenServerConfig={() => setShowServerCfg(true)}
             />
           )}
         </main>
@@ -361,7 +469,7 @@ export const App: React.FC = () => {
             key={item.id}
             type="button"
             className={activeTab === item.id ? 'is-active' : ''}
-            onClick={() => setActiveTab(item.id)}
+            onClick={() => navigateTab(item.id)}
           >
             {item.icon}
             <span>{item.label}</span>
@@ -371,11 +479,17 @@ export const App: React.FC = () => {
 
       {activeTarget && (
         <RemoteSessionView
+          t={t}
           target={activeTarget}
           serverConfig={serverConfig}
           authToken={user?.token || ''}
+          clientDisplayName={clientDisplayName}
+          preferences={preferences}
           onRouteResolved={handleRouteResolved}
-          onExit={() => setActiveTarget(null)}
+          onHotSwitchTransport={(next) =>
+            setActiveTarget((prev) => (prev ? { ...prev, transport: next } : prev))
+          }
+          onExit={handleExitSession}
         />
       )}
 

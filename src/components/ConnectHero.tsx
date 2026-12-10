@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
-import { ArrowRight, Globe, Radio, Server, ShieldCheck, Zap } from 'lucide-react';
+import { ArrowRight, Globe, Radio, Server, Zap } from 'lucide-react';
 import type { HistoryEntry, ServerConfig, TransportPreference } from '@/types';
+import type { I18nKey } from '@/i18n';
 
 interface ConnectHeroProps {
+  t: Record<I18nKey, string>;
   serverConfig: ServerConfig;
   recentHistory: HistoryEntry[];
   transport: TransportPreference;
@@ -12,6 +14,7 @@ interface ConnectHeroProps {
 }
 
 export const ConnectHero: React.FC<ConnectHeroProps> = ({
+  t,
   serverConfig,
   recentHistory,
   transport,
@@ -32,7 +35,6 @@ export const ConnectHero: React.FC<ConnectHeroProps> = ({
     <section className="connect-hero">
       <div className="hero-greeting">
         <h1>RustDesk Web</h1>
-        <p>WebRTC P2P 直连优先 · 多节点 WSS 中继自动回落 · WebCodecs 硬件解码</p>
       </div>
 
       <form className="connect-pill-form" onSubmit={handleSubmit}>
@@ -40,11 +42,11 @@ export const ConnectHero: React.FC<ConnectHeroProps> = ({
           type="text"
           value={peerId}
           onChange={(e) => setPeerId(e.target.value)}
-          placeholder="输入目标设备 ID（例如 123 456 789）"
+          placeholder={t.inputPeerPlaceholder}
           autoFocus
         />
         <button type="submit" className="btn-primary" disabled={!peerId.trim()}>
-          <span>连接</span>
+          <span>{t.connect}</span>
           <ArrowRight size={16} />
         </button>
       </form>
@@ -56,7 +58,7 @@ export const ConnectHero: React.FC<ConnectHeroProps> = ({
           onClick={() => onTransportChange('auto')}
         >
           <Zap size={14} />
-          <span>自动 (WebRTC → WSS)</span>
+          <span>{t.transportAuto}</span>
         </button>
         <button
           type="button"
@@ -64,7 +66,7 @@ export const ConnectHero: React.FC<ConnectHeroProps> = ({
           onClick={() => onTransportChange('webrtc')}
         >
           <Radio size={14} />
-          <span>仅 WebRTC P2P</span>
+          <span>{t.transportWebRtc}</span>
         </button>
         <button
           type="button"
@@ -72,22 +74,18 @@ export const ConnectHero: React.FC<ConnectHeroProps> = ({
           onClick={() => onTransportChange('ws')}
         >
           <Globe size={14} />
-          <span>仅 WSS 中继</span>
+          <span>{t.transportWss}</span>
         </button>
         <button type="button" className="gem-chip" onClick={onOpenServerConfig}>
           <Server size={14} />
-          <span>{serverConfig.idServer || '服务器设置'}</span>
+          <span>{serverConfig.idServer || t.serverSettings}</span>
         </button>
       </div>
 
       {recentHistory.length > 0 && (
         <div className="hero-recent-card">
           <div className="recent-head">
-            <span>最近连接（本地浏览器）</span>
-            <span className="status-pill">
-              <ShieldCheck size={12} />
-              端到端加密
-            </span>
+            <span>{t.recentLocal}</span>
           </div>
           <div className="recent-chips">
             {recentHistory.slice(0, 6).map((item) => (

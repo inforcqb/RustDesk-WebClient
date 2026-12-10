@@ -1,45 +1,99 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeftRight,
   Clipboard,
+  Hand,
+  Keyboard,
   Maximize2,
   Minimize2,
   Monitor,
+  MousePointer2,
   Power,
   RefreshCw,
+  ShieldAlert,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import type { ActiveRouteKind, ConnectTarget, ServerConfig, SessionMetrics } from '@/types';
-import { RustDeskWebSession, type DisplaySummary } from '@/protocol/session';
+import type {
+  ActiveRouteKind,
+  CodecPreference,
+  ConnectTarget,
+  QualityPreset,
+  RemoteClipboardPayload,
+  ServerConfig,
+  SessionMetrics,
+  TransportPreference,
+} from '@/types';
+import type { I18nKey } from '@/i18n';
+import type { TouchInputMode, WebClientPreferences } from '@/services/preferences';
+import { mapBrowserKeyEvent } from '@/protocol/keymap';
+import {
+  type AuthPromptState,
+  type DisplaySummary,
+  RustDeskWebSession,
+} from '@/protocol/session';
+import { KvmClipboardDialog } from './KvmClipboardDialog';
 
 interface RemoteSessionViewProps {
+  t: Record<I18nKey, string>;
   target: ConnectTarget;
   serverConfig: ServerConfig;
   authToken: string;
+  clientDisplayName: string;
+  preferences: WebClientPreferences;
   onRouteResolved: (route: ActiveRouteKind, hostname?: string) => void;
+  onHotSwitchTransport: (next: TransportPreference) => void;
   onExit: () => void;
 }
 
 export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
+  t,
   target,
   serverConfig,
   authToken,
+  clientDisplayName,
+  preferences,
   onRouteResolved,
+  onHotSwitchTransport,
   onExit,
 }) => {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imeInputRef = useRef<HTMLInputElement | null>(null);
   const sessionRef = useRef<RustDeskWebSession | null>(null);
 
-  const [statusText, setStatusText] = useState('正在初始化会话...');
+  const [statusText, setStatusText] = useState(t.connecting);
   const [route, setRoute] = useState<ActiveRouteKind>('connecting');
   const [connected, setConnected] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
-  const [passwordPrompt, setPasswordPrompt] = useState<string | null>(null);
+  const [remoteClosedReason, setRemoteClosedReason] = useState<string | null>(null);
+  const [authState, setAuthState] = useState<AuthPromptState | null>(null);
   const [passwordInput, setPasswordInput] = useState('');
+
   const [showHud, setShowHud] = useState(true);
+  const [showMenu, setShowMenu] = useState(false);
+  const [showClipboard, setShowClipboard] = useState(false);
+  const [unreadClip, setUnreadClip] = useState(false);
+  const [remoteClip, setRemoteClip] = useState<RemoteClipboardPayload | null>(null);
+
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [scaleMode, setScaleMode] = useState<'fit' | 'original'>('fit');
+  const [touchMode, setTouchMode] = useState<TouchInputMode>(preferences.defaultTouchMode);
+  const [codecPref, setCodecPref] = useState<CodecPreference>('auto');
+  const [qualityPref, setQualityPref] = useState<QualityPreset>('balanced');
+
   const [displays, setDisplays] = useState<DisplaySummary[]>([]);
   const [currentDisplay, setCurrentDisplay] = useState(0);
   const [peerHostname, setPeerHostname] = useState(target.alias || target.id);
+  const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
+    w: window.innerWidth,
+    h: window.innerHeight,
+  });
+
   const [metrics, setMetrics] = useState<SessionMetrics>({
     route: 'connecting',
     codec: '-',
@@ -50,44 +104,89 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     rttMs: 0,
   });
 
+  // Track active touch pointers for trackpad / two-finger scroll / long-press right-click
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number; startX: number; startY: number; startTime: number }>>(
+    new Map(),
+  );
+  const longPressTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setViewportSize({
+          w: Math.max(1, Math.floor(entry.contentRect.width)),
+          h: Math.max(1, Math.floor(entry.contentRect.height)),
+        });
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    setConnected(false);
+    setErrorText(null);
+    setRemoteClosedReason(null);
+    setAuthState(null);
+    setRoute('connecting');
 
-    const session = new RustDeskWebSession(target, serverConfig, authToken, canvas, {
-      onStatus: (status, nextRoute) => {
-        setStatusText(status);
-        setRoute(nextRoute);
+    const session = new RustDeskWebSession(
+      target,
+      serverConfig,
+      authToken,
+      clientDisplayName,
+      canvas,
+      {
+        onStatus: (status, nextRoute) => {
+          setStatusText(status);
+          setRoute(nextRoute);
+        },
+        onPeerInfo: (info) => {
+          setConnected(true);
+          setAuthState(null);
+          setErrorText(null);
+          setRemoteClosedReason(null);
+          setPeerHostname(info.hostname || target.alias || target.id);
+          setDisplays(info.displays);
+          setCurrentDisplay(info.currentDisplay);
+          onRouteResolved(route, info.hostname);
+        },
+        onAuthState: (state) => {
+          setAuthState(state);
+        },
+        onFrameSize: (w, h) => {
+          setFrameSize({ w, h });
+        },
+        onMetrics: (m) => {
+          setMetrics(m);
+          setRoute(m.route);
+        },
+        onClipboard: (payload) => {
+          setRemoteClip((prev) => {
+            if (prev?.imageUrl) URL.revokeObjectURL(prev.imageUrl);
+            return payload;
+          });
+          setUnreadClip(true);
+          if (preferences.autoClipboardSync && payload.kind === 'text' && payload.text) {
+            void navigator.clipboard?.writeText(payload.text).catch(() => {});
+          }
+        },
+        onError: (msg) => {
+          setErrorText(msg);
+        },
+        onClosed: (reason, remoteInitiated) => {
+          setConnected(false);
+          setStatusText(reason);
+          if (remoteInitiated) {
+            setRemoteClosedReason(reason);
+          }
+        },
       },
-      onPeerInfo: (info) => {
-        setConnected(true);
-        setPasswordPrompt(null);
-        setErrorText(null);
-        setPeerHostname(info.hostname || target.alias || target.id);
-        setDisplays(info.displays);
-        setCurrentDisplay(info.currentDisplay);
-        onRouteResolved(route, info.hostname);
-      },
-      onPasswordRequired: (hint) => {
-        setPasswordPrompt(hint || '请输入访问密码');
-      },
-      onMetrics: (m) => {
-        setMetrics(m);
-        setRoute(m.route);
-      },
-      onClipboard: (text) => {
-        if (navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(text).catch(() => {});
-        }
-      },
-      onError: (msg) => {
-        setErrorText(msg);
-      },
-      onClosed: (reason) => {
-        setConnected(false);
-        setStatusText(reason);
-      },
-    });
+    );
     sessionRef.current = session;
     void session.start();
 
@@ -104,38 +203,168 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const toRemoteCoords = (e: React.MouseEvent<HTMLCanvasElement>): { x: number; y: number } => {
+  // Compute exact aspect-ratio CSS box so the canvas never crops or introduces hidden letterbox drift.
+  const activeDisplay = displays[currentDisplay];
+  const logicalW = activeDisplay?.width || frameSize.w || 1280;
+  const logicalH = activeDisplay?.height || frameSize.h || 720;
+
+  let canvasStyle: React.CSSProperties;
+  if (scaleMode === 'original') {
+    const dpr = window.devicePixelRatio || 1;
+    canvasStyle = {
+      width: `${Math.round(logicalW / dpr)}px`,
+      height: `${Math.round(logicalH / dpr)}px`,
+    };
+  } else {
+    const scale = Math.min(viewportSize.w / logicalW, viewportSize.h / logicalH);
+    canvasStyle = {
+      width: `${Math.max(1, Math.floor(logicalW * scale))}px`,
+      height: `${Math.max(1, Math.floor(logicalH * scale))}px`,
+    };
+  }
+
+  const toRemoteDesktopCoords = (clientX: number, clientY: number): { x: number; y: number } => {
     const canvas = canvasRef.current;
-    if (!canvas || canvas.width === 0 || canvas.height === 0) return { x: 0, y: 0 };
+    if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
-    const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
-    return { x, y };
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    const nx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const ny = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    const baseX = activeDisplay?.x || 0;
+    const baseY = activeDisplay?.y || 0;
+    return {
+      x: baseX + nx * logicalW,
+      y: baseY + ny * logicalH,
+    };
+  };
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    sessionRef.current?.unlockAudio();
+    canvasRef.current?.focus();
+    canvasRef.current?.setPointerCapture(e.pointerId);
+
+    if (e.pointerType !== 'touch') {
+      const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
+      sessionRef.current?.sendMouseButton(e.button, true, x, y);
+      return;
+    }
+
+    activeTouchesRef.current.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
+      startTime: Date.now(),
+    });
+
+    if (activeTouchesRef.current.size === 1 && touchMode === 'direct') {
+      const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
+      sessionRef.current?.sendMouseMove(x, y);
+      clearLongPress();
+      longPressTimerRef.current = window.setTimeout(() => {
+        // Long press triggers right-click in direct touch mode
+        sessionRef.current?.sendMouseButton(2, true, x, y);
+        sessionRef.current?.sendMouseButton(2, false, x, y);
+        longPressTimerRef.current = null;
+      }, 520);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType !== 'touch') {
+      const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
+      sessionRef.current?.sendMouseMove(x, y);
+      return;
+    }
+
+    const prev = activeTouchesRef.current.get(e.pointerId);
+    if (!prev) return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    prev.x = e.clientX;
+    prev.y = e.clientY;
+
+    if (Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY) > 8) {
+      clearLongPress();
+    }
+
+    if (activeTouchesRef.current.size === 2) {
+      sessionRef.current?.sendMouseWheel(-dx * 2, -dy * 2);
+      return;
+    }
+
+    if (activeTouchesRef.current.size === 1) {
+      if (touchMode === 'trackpad') {
+        sessionRef.current?.sendMouseMoveRelative(dx * 1.4, dy * 1.4);
+      } else {
+        const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
+        sessionRef.current?.sendMouseMove(x, y);
+      }
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    clearLongPress();
+    if (e.pointerType !== 'touch') {
+      const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
+      sessionRef.current?.sendMouseButton(e.button, false, x, y);
+      return;
+    }
+
+    const touchCountBefore = activeTouchesRef.current.size;
+    const prev = activeTouchesRef.current.get(e.pointerId);
+    activeTouchesRef.current.delete(e.pointerId);
+    if (!prev) return;
+
+    const moved = Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY);
+    const elapsed = Date.now() - prev.startTime;
+
+    if (moved < 10 && elapsed < 420) {
+      const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
+      if (touchCountBefore === 2) {
+        // Two-finger tap -> right click
+        sessionRef.current?.sendMouseButton(2, true, x, y);
+        sessionRef.current?.sendMouseButton(2, false, x, y);
+      } else if (touchCountBefore === 1) {
+        // Single tap -> left click
+        sessionRef.current?.sendMouseButton(0, true, x, y);
+        sessionRef.current?.sendMouseButton(0, false, x, y);
+      }
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const mapped = mapBrowserKeyEvent(e);
+    if (mapped) sessionRef.current?.sendKeyPayload(mapped, true);
+  };
+
+  const handleKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const mapped = mapBrowserKeyEvent(e);
+    if (mapped) sessionRef.current?.sendKeyPayload(mapped, false);
   };
 
   const handlePasswordSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!passwordInput) return;
-    setPasswordPrompt(null);
     setStatusText('正在验证密码...');
     void sessionRef.current?.submitPassword(passwordInput);
     setPasswordInput('');
   };
 
   const handleToggleFullscreen = () => {
-    if (!document.fullscreenElement) {
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
       void document.documentElement.requestFullscreen().catch(() => {});
-    } else {
+    } else if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
-    }
-  };
-
-  const handleSendClipboard = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) sessionRef.current?.sendClipboard(text);
-    } catch {
-      // browser clipboard read permission denied
     }
   };
 
@@ -146,10 +375,18 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         ? 'WebRTC TURN'
         : route === 'wss-relay'
           ? 'WSS Relay'
-          : '连接中';
+          : t.connecting;
 
   return (
-    <div className="remote-viewport">
+    <div
+      ref={viewportRef}
+      className="remote-viewport"
+      style={{
+        overflow: scaleMode === 'original' ? 'auto' : 'hidden',
+        alignItems: scaleMode === 'original' ? 'flex-start' : 'center',
+        justifyContent: scaleMode === 'original' ? 'flex-start' : 'center',
+      }}
+    >
       <div className="remote-floating-bar">
         <span className="remote-bar-peer">{peerHostname}</span>
         <span
@@ -164,11 +401,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {routeLabel}
         </span>
 
+        {connected && (
+          <button
+            type="button"
+            className="icon-btn"
+            title={route === 'wss-relay' ? t.hotSwitchWebRtc : t.hotSwitchWss}
+            onClick={() => onHotSwitchTransport(route === 'wss-relay' ? 'webrtc' : 'ws')}
+          >
+            <ArrowLeftRight size={15} />
+          </button>
+        )}
+
         {displays.length > 1 && (
           <button
             type="button"
             className="icon-btn"
-            title={`切换显示器 (${currentDisplay + 1}/${displays.length})`}
+            title={`Display ${currentDisplay + 1}/${displays.length}`}
             onClick={() => {
               const next = (currentDisplay + 1) % displays.length;
               setCurrentDisplay(next);
@@ -182,16 +430,75 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         <button
           type="button"
           className="icon-btn"
-          title="发送剪贴板"
-          onClick={() => void handleSendClipboard()}
+          title={t.clipboardTitle}
+          style={{ position: 'relative' }}
+          onClick={() => {
+            setShowClipboard(true);
+            setUnreadClip(false);
+          }}
         >
           <Clipboard size={16} />
+          {unreadClip && (
+            <span
+              style={{
+                position: 'absolute',
+                top: 7,
+                right: 7,
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                background: 'var(--md-primary)',
+              }}
+            />
+          )}
         </button>
 
         <button
           type="button"
           className="icon-btn"
-          title="刷新画面"
+          title={touchMode === 'direct' ? t.touchDirect : t.touchTrackpad}
+          onClick={() => setTouchMode((m) => (m === 'direct' ? 'trackpad' : 'direct'))}
+        >
+          {touchMode === 'direct' ? <Hand size={16} /> : <MousePointer2 size={16} />}
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn"
+          title="软键盘 / IME"
+          onClick={() => imeInputRef.current?.focus()}
+        >
+          <Keyboard size={16} />
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn"
+          title={muted ? 'Unmute' : 'Mute'}
+          onClick={() => {
+            sessionRef.current?.unlockAudio();
+            setMuted((m) => {
+              sessionRef.current?.setAudioMuted(!m);
+              return !m;
+            });
+          }}
+        >
+          {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn"
+          title="Codec / Quality / Scale"
+          onClick={() => setShowMenu((v) => !v)}
+        >
+          <SlidersHorizontal size={16} />
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn"
+          title={t.refresh}
           onClick={() => sessionRef.current?.requestRefresh()}
         >
           <RefreshCw size={16} />
@@ -200,7 +507,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         <button
           type="button"
           className="icon-btn"
-          title="显示/隐藏统计 HUD"
+          title="HUD"
           onClick={() => setShowHud((v) => !v)}
         >
           <Activity size={16} />
@@ -209,7 +516,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         <button
           type="button"
           className="icon-btn"
-          title={isFullscreen ? '退出全屏' : '全屏'}
+          title="Fullscreen"
           onClick={handleToggleFullscreen}
         >
           {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
@@ -220,14 +527,89 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           className="btn-danger"
           style={{ height: 32, padding: '0 12px', fontSize: 12.5 }}
           onClick={() => {
-            sessionRef.current?.close();
+            sessionRef.current?.close('Disconnected by user', false);
             onExit();
           }}
         >
           <Power size={14} />
-          <span>断开</span>
+          <span>{t.disconnect}</span>
         </button>
       </div>
+
+      {showMenu && (
+        <div
+          className="remote-hud"
+          style={{ top: 70, left: '50%', right: 'auto', transform: 'translateX(-50%)', width: 290 }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {(['auto', 'av1', 'h265', 'h264', 'vp9'] as CodecPreference[]).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className={`gem-chip ${codecPref === c ? 'is-active' : ''}`}
+                  style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                  onClick={() => {
+                    setCodecPref(c);
+                    sessionRef.current?.setCodecPreference(c);
+                  }}
+                >
+                  {c === 'auto' ? t.codecAuto : c.toUpperCase()}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {(['balanced', 'best', 'low'] as QualityPreset[]).map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  className={`gem-chip ${qualityPref === q ? 'is-active' : ''}`}
+                  style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                  onClick={() => {
+                    setQualityPref(q);
+                    sessionRef.current?.setQualityPreset(q);
+                  }}
+                >
+                  {q === 'balanced'
+                    ? t.qualityBalanced
+                    : q === 'best'
+                      ? t.qualityBest
+                      : t.qualityLow}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`gem-chip ${scaleMode === 'fit' ? 'is-active' : ''}`}
+                style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                onClick={() => setScaleMode('fit')}
+              >
+                {t.scaleFit}
+              </button>
+              <button
+                type="button"
+                className={`gem-chip ${scaleMode === 'original' ? 'is-active' : ''}`}
+                style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                onClick={() => setScaleMode('original')}
+              >
+                {t.scaleOriginal}
+              </button>
+              <button
+                type="button"
+                className="gem-chip"
+                style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                onClick={() => sessionRef.current?.sendCtrlAltDel()}
+              >
+                <ShieldAlert size={12} />
+                <span>CAD</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showHud && (
         <aside className="remote-hud">
@@ -241,7 +623,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </div>
           <div className="hud-row">
             <span>Size</span>
-            <span>{metrics.width > 0 ? `${metrics.width}×${metrics.height}` : '-'}</span>
+            <span>
+              {activeDisplay?.width && metrics.width
+                ? `${activeDisplay.width}×${activeDisplay.height} → ${metrics.width}×${metrics.height}`
+                : metrics.width > 0
+                  ? `${metrics.width}×${metrics.height}`
+                  : '-'}
+            </span>
           </div>
           <div className="hud-row">
             <span>FPS</span>
@@ -255,7 +643,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <span>RTT</span>
             <span>{metrics.rttMs > 0 ? `${metrics.rttMs} ms` : '-'}</span>
           </div>
-          {metrics.relayHost && (
+          {metrics.relayHost && route === 'wss-relay' && (
             <div className="hud-row">
               <span>Relay</span>
               <span>{metrics.relayHost}</span>
@@ -264,94 +652,132 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </aside>
       )}
 
-      <canvas
-        ref={canvasRef}
-        className="remote-canvas"
-        tabIndex={0}
-        onContextMenu={(e) => e.preventDefault()}
-        onMouseMove={(e) => {
-          const { x, y } = toRemoteCoords(e);
-          sessionRef.current?.sendMouseMove(x, y);
+      {/* Hidden IME input for mobile virtual keyboard + CJK composition */}
+      <input
+        ref={imeInputRef}
+        type="text"
+        aria-hidden="true"
+        style={{
+          position: 'fixed',
+          opacity: 0,
+          pointerEvents: 'none',
+          width: 1,
+          height: 1,
+          bottom: 0,
+          left: 0,
         }}
-        onMouseDown={(e) => {
-          canvasRef.current?.focus();
-          const { x, y } = toRemoteCoords(e);
-          sessionRef.current?.sendMouseButton(e.button, true, x, y);
+        onCompositionEnd={(e) => {
+          const text = e.currentTarget.value;
+          if (text) sessionRef.current?.typeUnicodeText(text);
+          e.currentTarget.value = '';
         }}
-        onMouseUp={(e) => {
-          const { x, y } = toRemoteCoords(e);
-          sessionRef.current?.sendMouseButton(e.button, false, x, y);
-        }}
-        onWheel={(e) => {
-          sessionRef.current?.sendMouseWheel(e.deltaX, e.deltaY);
-        }}
-        onKeyDown={(e) => {
-          e.preventDefault();
-          const code = e.key.length === 1 ? e.key.charCodeAt(0) : e.keyCode;
-          sessionRef.current?.sendKey(code, true);
-        }}
-        onKeyUp={(e) => {
-          e.preventDefault();
-          const code = e.key.length === 1 ? e.key.charCodeAt(0) : e.keyCode;
-          sessionRef.current?.sendKey(code, false);
+        onInput={(e) => {
+          const native = e.nativeEvent as InputEvent;
+          if (!native.isComposing && e.currentTarget.value) {
+            sessionRef.current?.typeUnicodeText(e.currentTarget.value);
+            e.currentTarget.value = '';
+          }
         }}
       />
 
-      {!connected && !passwordPrompt && (
+      <canvas
+        ref={canvasRef}
+        className="remote-canvas"
+        style={{ ...canvasStyle, touchAction: 'none' }}
+        tabIndex={0}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onWheel={(e) => {
+          e.preventDefault();
+          sessionRef.current?.sendMouseWheel(e.deltaX, e.deltaY);
+        }}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
+      />
+
+      {!connected && !authState && (
         <div className="remote-status-overlay">
           <div className="status-box">
             <h3 style={{ margin: 0, fontWeight: 500 }}>
-              {errorText ? '连接失败' : `正在连接 ${target.alias || target.id}`}
+              {errorText
+                ? t.connectFailed
+                : remoteClosedReason
+                  ? t.peerDisconnected
+                  : `${t.connectingTo} ${target.alias || target.id}`}
             </h3>
             <p style={{ margin: 0, fontSize: 13.5, color: 'var(--md-text-2)' }}>
-              {errorText || statusText}
+              {errorText || remoteClosedReason || statusText}
             </p>
             <button
               type="button"
               className="btn-tonal"
               onClick={() => {
-                sessionRef.current?.close();
+                sessionRef.current?.close('', false);
                 onExit();
               }}
             >
-              返回列表
+              {t.backToList}
             </button>
           </div>
         </div>
       )}
 
-      {passwordPrompt && (
+      {authState && !connected && (
         <div className="dialog-backdrop">
           <form className="dialog-card" onSubmit={handlePasswordSubmit}>
-            <h2>身份验证</h2>
-            <p className="dialog-sub">{passwordPrompt}</p>
-            <div className="field-group">
-              <label>设备密码</label>
-              <input
-                type="password"
-                value={passwordInput}
-                onChange={(e) => setPasswordInput(e.target.value)}
-                placeholder="请输入远程访问密码"
-                autoFocus
-              />
-            </div>
+            <h2>{t.authTitle}</h2>
+            <p className="dialog-sub">
+              {authState.mode === 'click-only'
+                ? t.authNoPassword
+                : authState.error || t.authBothHint}
+            </p>
+
+            {authState.mode === 'both' && (
+              <div className="field-group">
+                <label>{t.devicePassword}</label>
+                <input
+                  type="password"
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder={t.enterPasswordPlaceholder}
+                  autoFocus
+                />
+              </div>
+            )}
+
             <div className="dialog-actions">
               <button
                 type="button"
                 className="btn-ghost"
                 onClick={() => {
-                  sessionRef.current?.close();
+                  sessionRef.current?.close('', false);
                   onExit();
                 }}
               >
-                取消
+                {t.cancel}
               </button>
-              <button type="submit" className="btn-primary">
-                确认连接
-              </button>
+              {authState.mode === 'both' && (
+                <button type="submit" className="btn-primary" disabled={!passwordInput}>
+                  {t.confirmConnect}
+                </button>
+              )}
             </div>
           </form>
         </div>
+      )}
+
+      {showClipboard && (
+        <KvmClipboardDialog
+          t={t}
+          remoteClipboard={remoteClip}
+          onSendText={(text) => sessionRef.current?.sendClipboardText(text)}
+          onTypeText={(text) => sessionRef.current?.typeUnicodeText(text)}
+          onSendImagePng={(png) => sessionRef.current?.sendClipboardImagePng(png)}
+          onClose={() => setShowClipboard(false)}
+        />
       )}
     </div>
   );

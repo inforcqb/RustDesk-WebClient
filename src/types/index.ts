@@ -1,10 +1,19 @@
 export type ThemeMode = 'dark' | 'light';
 
-export type NavTab = 'connect' | 'online' | 'addressbook' | 'history';
+export type NavTab = 'connect' | 'online' | 'addressbook' | 'history' | 'settings';
 
 export type TransportPreference = 'auto' | 'webrtc' | 'ws';
 
-export type ActiveRouteKind = 'connecting' | 'webrtc-p2p' | 'webrtc-relay' | 'wss-relay' | 'disconnected';
+export type CodecPreference = 'auto' | 'av1' | 'h265' | 'h264' | 'vp9';
+
+export type QualityPreset = 'balanced' | 'best' | 'low';
+
+export type ActiveRouteKind =
+  | 'connecting'
+  | 'webrtc-p2p'
+  | 'webrtc-relay'
+  | 'wss-relay'
+  | 'disconnected';
 
 export interface UserProfile {
   name: string;
@@ -55,6 +64,14 @@ export interface SessionMetrics {
   bitrateKbps: number;
   rttMs: number;
   relayHost?: string;
+}
+
+export interface RemoteClipboardPayload {
+  kind: 'text' | 'image';
+  text?: string;
+  imageUrl?: string;
+  imageBytes?: Uint8Array;
+  updatedAt: number;
 }
 
 export interface ConnectTarget {

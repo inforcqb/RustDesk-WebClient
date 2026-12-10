@@ -1,8 +1,10 @@
 import React from 'react';
 import { Clock, Trash2, CloudOff } from 'lucide-react';
 import type { HistoryEntry } from '@/types';
+import type { I18nKey } from '@/i18n';
 
 interface HistoryViewProps {
+  t: Record<I18nKey, string>;
   entries: HistoryEntry[];
   onConnect: (id: string, alias?: string) => void;
   onRemove: (id: string) => void;
@@ -11,7 +13,7 @@ interface HistoryViewProps {
 
 function formatTime(ts: number): string {
   try {
-    return new Date(ts).toLocaleString('zh-CN', {
+    return new Date(ts).toLocaleString(undefined, {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
@@ -23,6 +25,7 @@ function formatTime(ts: number): string {
 }
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
+  t,
   entries,
   onConnect,
   onRemove,
@@ -32,10 +35,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     <section>
       <div className="page-header">
         <div className="page-title-group">
-          <h2>连接历史</h2>
-          <span className="status-pill" title="历史记录仅存于本地浏览器，服务端同步接口已预留 WIP">
+          <h2>{t.navHistory}</h2>
+          <span className="status-pill">
             <CloudOff size={12} />
-            仅本地浏览器 · 同步 WIP
+            {t.historyLocalTag}
           </span>
         </div>
 
@@ -43,7 +46,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           <div className="page-tools">
             <button type="button" className="btn-danger" onClick={onClearAll}>
               <Trash2 size={15} />
-              <span>清空历史</span>
+              <span>{t.clearHistory}</span>
             </button>
           </div>
         )}
@@ -52,8 +55,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       {entries.length === 0 ? (
         <div className="empty-state">
           <Clock size={30} />
-          <h3>暂无连接历史</h3>
-          <p>通过本浏览器发起的连接会自动记录在这里，与地址簿和在线设备列表完全独立。</p>
+          <h3>{t.noHistory}</h3>
+          <p>{t.noHistoryHint}</p>
         </div>
       ) : (
         <div className="peer-grid">
@@ -84,15 +87,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               </div>
 
               <div className="peer-meta">
-                <span>上次 {formatTime(item.lastConnectedAt)}</span>
-                <span>连接 {item.connectCount} 次</span>
+                <span>{`${t.lastConnected} ${formatTime(item.lastConnectedAt)}`}</span>
+                <span>{`${item.connectCount} ${t.connectCount}`}</span>
               </div>
 
               <div className="peer-card-actions">
                 <button
                   type="button"
                   className="icon-btn"
-                  title="删除记录"
                   onClick={() => onRemove(item.id)}
                 >
                   <Trash2 size={15} />
@@ -103,7 +105,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   style={{ height: 34, padding: '0 14px', fontSize: 13 }}
                   onClick={() => onConnect(item.id, item.alias || item.hostname)}
                 >
-                  重新连接
+                  {t.reconnect}
                 </button>
               </div>
             </div>
