@@ -72,7 +72,15 @@ export class RustDeskWebSession {
 
   async start(): Promise<void> {
     if (!WebCodecsRenderer.isSupported()) {
-      this.callbacks.onError('当前浏览器不支持 WebCodecs 硬件解码，请使用最新版 Chrome / Edge / Safari');
+      if (typeof window !== 'undefined' && !window.isSecureContext) {
+        this.callbacks.onError(
+          '当前页面处于非安全上下文（明文 HTTP），浏览器已禁用 WebCodecs；请通过 HTTPS 或 http://localhost 访问，或在浏览器 flags 中将该地址加入安全源。',
+        );
+      } else {
+        this.callbacks.onError(
+          '当前浏览器不支持 WebCodecs 硬件解码，请升级至最新版 Chrome / Edge / Safari。',
+        );
+      }
       return;
     }
 

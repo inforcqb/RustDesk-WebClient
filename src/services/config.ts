@@ -97,13 +97,18 @@ export function buildWsUrl(
   }
 
   const { host, port } = splitHostPort(raw);
-  if (isIpLiteral(host)) {
-    const defaultPort = role === 'id' ? 21116 : 21117;
-    const wsPort = (port ?? defaultPort) + 2;
-    return `ws://${host}:${wsPort}`;
+  const defaultPort = role === 'id' ? 21116 : 21117;
+  const directWsPort = (port ?? defaultPort) + 2;
+
+  // IP literal or direct plain-HTTP access to rustdesk-api (e.g. :21114 without Nginx/Caddy)
+  // connects straight to hbbs (:21118) / hbbr (:21119).
+  const isDirectApiHttp =
+    !isHttps && Boolean(window.location.port) && window.location.port !== '80';
+  if (isIpLiteral(host) || isDirectApiHttp) {
+    return `ws://${host}:${directWsPort}`;
   }
 
-  // Domain endpoint: route via /ws/id or /ws/relay on the reverse proxy (supports multi-relay hosts)
+  // HTTPS or standard-port reverse proxy: route via /ws/id or /ws/relay (supports multi-relay hosts)
   const path = role === 'id' ? '/ws/id' : '/ws/relay';
   const sameOriginHost = host.toLowerCase() === window.location.hostname.toLowerCase();
   const originPort = sameOriginHost && window.location.port ? `:${window.location.port}` : '';
