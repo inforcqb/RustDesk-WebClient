@@ -1,0 +1,515 @@
+@use './tokens';
+@use './mixins' as *;
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--md-bg);
+  color: var(--md-text);
+  font-family: var(--md-font-sans);
+  font-size: 15px;
+  line-height: 22px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--md-primary);
+  text-decoration: none;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--md-surface-highest);
+  border-radius: 9999px;
+}
+
+// ============================================================================
+// Shell Layout: Collapsible Gemini MD3 Rail + Top Bar + Main Content
+// ============================================================================
+.app-shell {
+  display: flex;
+  min-height: 100vh;
+  background: var(--md-bg);
+}
+
+.app-rail {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  width: var(--md-rail-expanded);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px;
+  background: var(--md-surface-container);
+  border-right: 1px solid var(--md-line);
+  transition: width 0.36s var(--md-ease-standard);
+  z-index: 30;
+  overflow: hidden;
+
+  &.is-collapsed {
+    width: var(--md-rail-collapsed);
+    padding: 12px 6px;
+
+    .rail-label,
+    .rail-brand-text,
+    .rail-section-label,
+    .rail-footer-meta {
+      opacity: 0;
+      width: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    .rail-nav-item {
+      justify-content: center;
+      padding: 0;
+    }
+  }
+}
+
+.rail-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 4px 12px;
+}
+
+.rail-toggle-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--md-text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease;
+  @include focus-ring;
+
+  &:hover {
+    background: var(--md-surface-container-high);
+    color: var(--md-text);
+  }
+}
+
+.rail-brand-text {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  background: var(--md-brand-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  white-space: nowrap;
+  transition: opacity 0.2s ease;
+}
+
+.rail-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.rail-section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--md-text-3);
+  padding: 14px 14px 6px;
+  white-space: nowrap;
+}
+
+.rail-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: var(--md-radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--md-text-2);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  transition: background-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+  @include focus-ring;
+
+  svg {
+    flex-shrink: 0;
+  }
+
+  &:hover {
+    background: var(--md-surface-container-high);
+    color: var(--md-text);
+  }
+
+  &.is-active {
+    background: var(--md-selected);
+    color: var(--md-on-selected);
+    box-shadow: var(--md-selected-ring);
+  }
+}
+
+.rail-badge {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: var(--md-radius-pill);
+  background: var(--md-surface-container-high);
+  color: var(--md-text-2);
+  @include tabular-nums;
+
+  .is-active & {
+    background: rgba(255, 255, 255, 0.16);
+    color: inherit;
+  }
+}
+
+.rail-footer {
+  padding-top: 10px;
+  border-top: 1px solid var(--md-line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.app-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-topbar {
+  position: sticky;
+  top: 0;
+  height: 60px;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: color-mix(in srgb, var(--md-bg) 86%, transparent);
+  backdrop-filter: blur(12px);
+  z-index: 20;
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.topbar-title {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--md-text);
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--md-text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease;
+  @include focus-ring;
+
+  &:hover {
+    background: var(--md-surface-container-high);
+    color: var(--md-text);
+  }
+}
+
+.app-main {
+  flex: 1;
+  width: min(100%, 1160px);
+  margin: 0 auto;
+  padding: 16px 28px 48px;
+}
+
+// ============================================================================
+// Common Gemini MD3 Controls
+// ============================================================================
+.btn-primary {
+  @include gem-pill-button;
+  background: var(--md-accent);
+  color: var(--md-on-accent);
+
+  &:hover:not(:disabled) {
+    background: var(--md-accent-hover);
+  }
+}
+
+.btn-tonal {
+  @include gem-pill-button;
+  background: var(--md-surface-container-high);
+  color: var(--md-text);
+  border-color: var(--md-card-outline);
+
+  &:hover:not(:disabled) {
+    background: var(--md-surface-highest);
+  }
+}
+
+.btn-ghost {
+  @include gem-pill-button;
+  background: transparent;
+  color: var(--md-text-2);
+
+  &:hover:not(:disabled) {
+    background: var(--md-surface-container-high);
+    color: var(--md-text);
+  }
+}
+
+.btn-danger {
+  @include gem-pill-button;
+  background: var(--md-red-container);
+  color: var(--md-red);
+
+  &:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+}
+
+.gem-chip {
+  @include gem-chip;
+}
+
+.gem-card {
+  @include gem-card;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--md-text-3);
+
+  &.is-online {
+    background: var(--md-green);
+    box-shadow: 0 0 0 3px var(--md-green-container);
+  }
+
+  &.is-offline {
+    background: var(--md-text-3);
+    opacity: 0.6;
+  }
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--md-radius-pill);
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--md-surface-container-high);
+  color: var(--md-text-2);
+
+  &.is-online {
+    background: var(--md-green-container);
+    color: var(--md-green);
+  }
+
+  &.is-webrtc {
+    background: var(--md-accent-container);
+    color: var(--md-on-accent-container);
+  }
+
+  &.is-relay {
+    background: var(--md-amber-container);
+    color: var(--md-amber);
+  }
+
+  &.is-error {
+    background: var(--md-red-container);
+    color: var(--md-red);
+  }
+}
+
+// ============================================================================
+// Modal / Dialog (MD3 28px Dialog)
+// ============================================================================
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 100;
+}
+
+.dialog-card {
+  width: min(100%, 420px);
+  background: var(--md-surface);
+  border: 1px solid var(--md-card-outline);
+  border-radius: var(--md-radius-dialog);
+  padding: 24px;
+  box-shadow: var(--md-elev-2);
+
+  h2 {
+    margin: 0 0 6px;
+    font-size: 20px;
+    font-weight: 500;
+  }
+
+  p.dialog-sub {
+    margin: 0 0 18px;
+    font-size: 13.5px;
+    color: var(--md-text-2);
+  }
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+
+  label {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--md-text-2);
+  }
+
+  input,
+  select {
+    height: 44px;
+    padding: 0 16px;
+    border-radius: var(--md-radius-pill);
+    border: 1px solid var(--md-card-outline);
+    background: var(--md-surface-container-high);
+    font-size: 14.5px;
+    outline: none;
+    transition: border-color 0.16s ease, background-color 0.16s ease;
+
+    &:focus {
+      border-color: var(--md-primary);
+      background: var(--md-field);
+    }
+  }
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+// ============================================================================
+// Responsive Mobile Bottom Bar
+// ============================================================================
+.mobile-bottom-nav {
+  display: none;
+}
+
+@media (max-width: 820px) {
+  .app-rail {
+    display: none;
+  }
+
+  .app-main {
+    padding: 12px 16px 84px;
+  }
+
+  .app-topbar {
+    padding: 0 16px;
+  }
+
+  .mobile-bottom-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 64px;
+    padding: 6px 12px;
+    background: var(--md-surface-container);
+    border-top: 1px solid var(--md-line);
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    z-index: 40;
+
+    button {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      padding: 6px 14px;
+      border-radius: var(--md-radius-pill);
+      border: none;
+      background: transparent;
+      color: var(--md-text-2);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+
+      &.is-active {
+        background: var(--md-selected);
+        color: var(--md-on-selected);
+      }
+    }
+  }
+}

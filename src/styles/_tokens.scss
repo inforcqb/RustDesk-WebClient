@@ -1,0 +1,102 @@
+// Gemini + Material Design 3 Design Tokens (Light & Dark)
+
+:root,
+:root[data-theme='light'] {
+  --md-bg: #f8fafd;
+  --md-surface: #ffffff;
+  --md-surface-dim: #edf2f8;
+  --md-surface-container: #f0f4f9;
+  --md-surface-container-high: #e6ecf5;
+  --md-surface-highest: #dde3ea;
+  --md-field: #ffffff;
+
+  --md-primary: #0b57d0;
+  --md-on-primary: #ffffff;
+  --md-accent: #c2e7ff;
+  --md-accent-hover: #a8dcff;
+  --md-on-accent: #001d35;
+  --md-accent-container: #d3e3fd;
+  --md-on-accent-container: #0842a0;
+
+  --md-selected: #d3e3fd;
+  --md-on-selected: #001d35;
+  --md-selected-ring: 0 1px 3px rgba(11, 87, 208, 0.08);
+
+  --md-text: #1f1f1f;
+  --md-text-2: #444746;
+  --md-text-3: #70757a;
+
+  --md-line: rgba(15, 23, 42, 0.08);
+  --md-card-outline: rgba(15, 23, 42, 0.09);
+  --md-outline: #747775;
+
+  --md-green: #006c35;
+  --md-green-container: #e8f4ec;
+  --md-red: #b3251e;
+  --md-red-container: #f9edef;
+  --md-amber: #8a5300;
+  --md-amber-container: #fef3dc;
+
+  --md-brand-gradient: linear-gradient(110deg, #1b6ef3 0%, #7b5cd6 54%, #d96570 100%);
+  --md-elev-1: 0 2px 12px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --md-elev-2: 0 8px 28px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --md-field-shadow: 0 4px 16px -4px rgba(11, 87, 208, 0.12), 0 1px 3px rgba(15, 23, 42, 0.06);
+
+  --md-radius-card: 24px;
+  --md-radius-panel: 20px;
+  --md-radius-dialog: 28px;
+  --md-radius-search: 32px;
+  --md-radius-badge: 8px;
+  --md-radius-pill: 9999px;
+
+  --md-rail-collapsed: 56px;
+  --md-rail-expanded: 280px;
+  --md-ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --md-font-sans: 'Google Sans Flex', 'Google Sans', system-ui, -apple-system, 'PingFang SC',
+    'HarmonyOS Sans SC', 'MiSans', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --md-font-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+}
+
+:root[data-theme='dark'],
+:root.dark {
+  --md-bg: #131314;
+  --md-surface: #1e1f20;
+  --md-surface-dim: #18191b;
+  --md-surface-container: #1b1c1e;
+  --md-surface-container-high: #282a2c;
+  --md-surface-highest: #333537;
+  --md-field: #1e1f20;
+
+  --md-primary: #a8c7fa;
+  --md-on-primary: #062e6f;
+  --md-accent: #004a77;
+  --md-accent-hover: #005b92;
+  --md-on-accent: #c2e7ff;
+  --md-accent-container: #1f3760;
+  --md-on-accent-container: #d3e3fd;
+
+  --md-selected: #1f3760;
+  --md-on-selected: #d3e3fd;
+  --md-selected-ring: 0 0 0 1px rgba(168, 199, 250, 0.16);
+
+  --md-text: #e3e3e3;
+  --md-text-2: #c4c7c5;
+  --md-text-3: #8e918f;
+
+  --md-line: rgba(255, 255, 255, 0.1);
+  --md-card-outline: rgba(255, 255, 255, 0.08);
+  --md-outline: #8e918f;
+
+  --md-green: #4ade80;
+  --md-green-container: #16281e;
+  --md-red: #f87171;
+  --md-red-container: #2c191b;
+  --md-amber: #fbbf24;
+  --md-amber-container: #2a2213;
+
+  --md-brand-gradient: linear-gradient(110deg, #7cacf8 0%, #c597ff 54%, #ff8983 100%);
+  --md-elev-1: 0 4px 16px rgba(0, 0, 0, 0.28);
+  --md-elev-2: 0 12px 36px rgba(0, 0, 0, 0.48);
+  --md-field-shadow: 0 4px 18px -4px rgba(0, 0, 0, 0.5);
+}

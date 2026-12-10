@@ -1,0 +1,77 @@
+@mixin gem-card($padding: 20px, $radius: var(--md-radius-card)) {
+  background: var(--md-surface);
+  border: 1px solid var(--md-card-outline);
+  border-radius: $radius;
+  padding: $padding;
+  box-shadow: var(--md-elev-1);
+}
+
+@mixin gem-pill-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: var(--md-radius-pill);
+  border: 1px solid transparent;
+  font-family: var(--md-font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease,
+    transform 0.14s var(--md-ease-standard);
+
+  &:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  &:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+}
+
+@mixin gem-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--md-radius-pill);
+  border: 1px solid var(--md-card-outline);
+  background: var(--md-surface-container-high);
+  color: var(--md-text-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease,
+    box-shadow 0.18s ease;
+
+  &:hover {
+    background: var(--md-surface-highest);
+    color: var(--md-text);
+  }
+
+  &.is-active {
+    background: var(--md-selected);
+    color: var(--md-on-selected);
+    border-color: transparent;
+    box-shadow: var(--md-selected-ring);
+  }
+}
+
+@mixin tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@mixin focus-ring {
+  &:focus-visible {
+    outline: 2px solid var(--md-primary);
+    outline-offset: 2px;
+  }
+}
