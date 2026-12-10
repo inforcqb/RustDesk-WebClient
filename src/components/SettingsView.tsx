@@ -1,5 +1,5 @@
-import React from 'react';
-import { Server } from 'lucide-react';
+import React, { useState } from 'react';
+import { KeyRound, Server } from 'lucide-react';
 import type { ServerConfig, ThemeMode } from '@/types';
 import {
   detectBrowserLocale,
@@ -8,7 +8,11 @@ import {
   type LocaleSetting,
   type SupportedLocale,
 } from '@/i18n';
-import type { WebClientPreferences } from '@/services/preferences';
+import {
+  clearAllSavedPasswords,
+  getSavedPasswordCount,
+  type WebClientPreferences,
+} from '@/services/preferences';
 
 interface SettingsViewProps {
   t: Record<I18nKey, string>;
@@ -36,6 +40,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenServerConfig,
 }) => {
   const detectedName = LOCALE_NATIVE_NAMES[detectBrowserLocale()];
+  const [savedPwCount, setSavedPwCount] = useState<number>(() => getSavedPasswordCount());
 
   return (
     <section style={{ maxWidth: 760, display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -153,6 +158,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
         </div>
+      </div>
+
+      <div className="gem-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
+        <div>
+          <div style={{ fontWeight: 500 }}>{t.savedPasswordsLabel}</div>
+          <div style={{ fontSize: 13, color: 'var(--md-text-2)', marginTop: 2 }}>
+            {savedPwCount}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn-tonal"
+          disabled={savedPwCount === 0}
+          onClick={() => {
+            clearAllSavedPasswords();
+            setSavedPwCount(0);
+          }}
+        >
+          <KeyRound size={15} />
+          <span>{t.clearSavedPasswords}</span>
+        </button>
       </div>
 
       <div className="gem-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>

@@ -1,3 +1,4 @@
+import { decompress as zstdDecompress } from 'fzstd';
 import type {
   ActiveRouteKind,
   CodecPreference,
@@ -93,6 +94,7 @@ export class RustDeskWebSession {
   private lastRttMs = 0;
   private pendingHash: { salt: string; challenge: string } | null = null;
   private peerHostname = '';
+  private displays: DisplaySummary[] = [];
   private closed = false;
   private localClosing = false;
 
@@ -104,9 +106,15 @@ export class RustDeskWebSession {
     canvas: HTMLCanvasElement,
     private readonly callbacks: SessionCallbacks,
   ) {
-    this.renderer = new WebCodecsRenderer(canvas, (w, h) => {
-      this.callbacks.onFrameSize(w, h);
-    });
+    this.renderer = new WebCodecsRenderer(
+      canvas,
+      (w, h) => {
+        this.callbacks.onFrameSize(w, h);
+      },
+      () => {
+        this.requestRefresh();
+      },
+    );
     this.audioPlayer = new WebCodecsAudioPlayer();
   }
 
@@ -511,12 +519,18 @@ export class RustDeskWebSession {
               height: Number(d.height || 0),
             }))
           : [];
+        const currentIdx = Number(pi.current_display || 0);
+        this.displays = displays;
+        const activeDisp = displays[currentIdx] || displays[0];
+        if (activeDisp && activeDisp.width > 0 && activeDisp.height > 0) {
+          this.renderer.setExpectedSize(activeDisp.width, activeDisp.height);
+        }
         this.callbacks.onAuthState(null);
         this.callbacks.onPeerInfo({
           hostname: this.peerHostname,
           username: String(pi.username || ''),
           displays,
-          currentDisplay: Number(pi.current_display || 0),
+          currentDisplay: currentIdx,
         });
         this.callbacks.onStatus('已连接', this.routeKind);
       }
@@ -533,27 +547,13 @@ export class RustDeskWebSession {
       return;
     }
 
+    if (msg.multi_clipboards && Array.isArray(msg.multi_clipboards.clipboards)) {
+      void this.handleIncomingClipboards(msg.multi_clipboards.clipboards);
+      return;
+    }
+
     if (msg.clipboard && msg.clipboard.content instanceof Uint8Array) {
-      const fmt = Number(msg.clipboard.format || 0);
-      // ClipboardFormat: 0 = Text, 3 = ImagePng
-      if (fmt === 3) {
-        const bytes = new Uint8Array(msg.clipboard.content);
-        const blob = new Blob([bytes], { type: 'image/png' });
-        const url = URL.createObjectURL(blob);
-        this.callbacks.onClipboard({
-          kind: 'image',
-          imageUrl: url,
-          imageBytes: bytes,
-          updatedAt: Date.now(),
-        });
-      } else {
-        const text = new TextDecoder().decode(msg.clipboard.content);
-        this.callbacks.onClipboard({
-          kind: 'text',
-          text,
-          updatedAt: Date.now(),
-        });
-      }
+      void this.handleIncomingClipboards([msg.clipboard]);
       return;
     }
 
@@ -657,6 +657,109 @@ export class RustDeskWebSession {
     });
   }
 
+  setCustomVideoPolicy(policy: {
+    targetBitrateKbps: number;
+    referenceBitrateKbps: number;
+    minFps: number;
+    maxFps: number;
+  }): void {
+    const target = Math.max(200, Math.min(100000, Math.round(policy.targetBitrateKbps)));
+    const ref = Math.max(200, Math.min(target, Math.round(policy.referenceBitrateKbps)));
+    const minFps = Math.max(5, Math.min(240, Math.round(policy.minFps)));
+    const maxFps = Math.max(minFps, Math.min(240, Math.round(policy.maxFps)));
+    this.sendMediaMessage({
+      misc: {
+        option: {
+          image_quality: 1, // ImageQuality::Custom
+          custom_fps: maxFps,
+          video_policy: {
+            target_bitrate_kbps: target,
+            reference_bitrate_kbps: ref,
+            min_fps: minFps,
+            max_fps: maxFps,
+            rate_control: 0, // LOW_LATENCY_VBR
+            adaptive: true,
+          },
+        },
+      },
+    });
+  }
+
+  private async handleIncomingClipboards(items: any[]): Promise<void> {
+    // ClipboardFormat: Text = 0, ImageRgba = 21, ImagePng = 22
+    const decodeBytes = (cb: any): Uint8Array | null => {
+      if (!(cb?.content instanceof Uint8Array) || cb.content.length === 0) return null;
+      if (!cb.compress) return cb.content;
+      try {
+        return zstdDecompress(cb.content);
+      } catch {
+        return null;
+      }
+    };
+
+    const pngItem = items.find((c) => Number(c?.format || 0) === 22);
+    if (pngItem) {
+      const bytes = decodeBytes(pngItem);
+      if (bytes && bytes.length > 0) {
+        const copy = new Uint8Array(bytes);
+        const blob = new Blob([copy], { type: 'image/png' });
+        this.callbacks.onClipboard({
+          kind: 'image',
+          imageUrl: URL.createObjectURL(blob),
+          imageBytes: copy,
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+    }
+
+    const rgbaItem = items.find((c) => Number(c?.format || 0) === 21);
+    if (rgbaItem) {
+      const bytes = decodeBytes(rgbaItem);
+      const w = Number(rgbaItem.width || 0);
+      const h = Number(rgbaItem.height || 0);
+      if (bytes && w > 0 && h > 0 && bytes.length >= w * h * 4) {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            const imgData = new ImageData(new Uint8ClampedArray(bytes.subarray(0, w * h * 4)), w, h);
+            ctx.putImageData(imgData, 0, 0);
+            const pngBlob = await new Promise<Blob | null>((resolve) =>
+              canvas.toBlob((b) => resolve(b), 'image/png'),
+            );
+            if (pngBlob) {
+              const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+              this.callbacks.onClipboard({
+                kind: 'image',
+                imageUrl: URL.createObjectURL(pngBlob),
+                imageBytes: pngBytes,
+                updatedAt: Date.now(),
+              });
+              return;
+            }
+          }
+        } catch {
+          // fall through to text if RGBA conversion fails
+        }
+      }
+    }
+
+    const textItem = items.find((c) => Number(c?.format || 0) === 0);
+    if (textItem) {
+      const bytes = decodeBytes(textItem);
+      if (bytes) {
+        this.callbacks.onClipboard({
+          kind: 'text',
+          text: new TextDecoder().decode(bytes),
+          updatedAt: Date.now(),
+        });
+      }
+    }
+  }
+
   private handleVideoFrame(vf: Record<string, any>): void {
     const groups: Array<[VideoCodecKind, any]> = [
       ['H264', vf.h264s],
@@ -755,15 +858,23 @@ export class RustDeskWebSession {
 
   sendClipboardImagePng(pngBytes: Uint8Array): void {
     this.sendMediaMessage({
-      clipboard: {
-        compress: false,
-        format: 3, // ImagePng
-        content: pngBytes,
+      multi_clipboards: {
+        clipboards: [
+          {
+            compress: false,
+            format: 22, // ClipboardFormat::ImagePng
+            content: pngBytes,
+          },
+        ],
       },
     });
   }
 
   switchDisplay(displayIndex: number): void {
+    const disp = this.displays[displayIndex];
+    if (disp && disp.width > 0 && disp.height > 0) {
+      this.renderer.setExpectedSize(disp.width, disp.height);
+    }
     this.sendMediaMessage({
       misc: {
         switch_display: {

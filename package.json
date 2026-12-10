@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "fzstd": "^0.1.1",
     "libsodium-wrappers": "^0.7.15",
     "lucide-react": "^0.469.0",
     "protobufjs": "^7.4.0",

@@ -47,7 +47,7 @@ export const KvmClipboardDialog: React.FC<KvmClipboardDialogProps> = ({
     window.setTimeout(() => setNotice(''), 2200);
   };
 
-  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+  const handlePaste = async (e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of Array.from(items)) {
@@ -116,6 +116,7 @@ export const KvmClipboardDialog: React.FC<KvmClipboardDialogProps> = ({
         className="dialog-card"
         style={{ width: 'min(100%, 540px)' }}
         onClick={(e) => e.stopPropagation()}
+        onPaste={(e) => void handlePaste(e)}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
           <h2 style={{ margin: 0 }}>{t.clipboardTitle}</h2>
@@ -130,7 +131,6 @@ export const KvmClipboardDialog: React.FC<KvmClipboardDialogProps> = ({
             rows={4}
             value={text}
             onChange={(e) => setText(e.target.value)}
-            onPaste={(e) => void handlePaste(e)}
             placeholder={t.clipTextPlaceholder}
             style={{
               width: '100%',

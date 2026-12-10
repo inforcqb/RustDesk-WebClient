@@ -1,10 +1,17 @@
 export type VideoCodecKind = 'H264' | 'H265' | 'AV1' | 'VP9';
 
+// Level 5.1 strings so 2560x1600 / 4K streams do not get clamped to Level 4.0 (1280x720 / 1080p)
+// by Chromium's Windows D3D11/MediaFoundation hardware decoder.
 const CODEC_CONFIGS: Record<VideoCodecKind, string> = {
-  H264: 'avc1.42E028',
-  H265: 'hvc1.1.6.L120.90',
-  AV1: 'av01.0.04M.08',
-  VP9: 'vp09.00.10.08',
+  H264: 'avc1.640033',
+  H265: 'hvc1.1.6.L153.90',
+  AV1: 'av01.0.08M.08',
+  VP9: 'vp09.00.41.08',
+};
+
+const CODEC_FALLBACKS: Partial<Record<VideoCodecKind, string[]>> = {
+  H264: ['avc1.42E033', 'avc1.42E028'],
+  H265: ['hev1.1.6.L153.90', 'hvc1.1.6.L120.90'],
 };
 
 export interface SupportedVideoCodecs {
@@ -19,22 +26,29 @@ export async function probeSupportedVideoCodecs(): Promise<SupportedVideoCodecs>
   if (typeof window === 'undefined' || !('VideoDecoder' in window)) {
     return result;
   }
-  const probe = async (codec: string): Promise<boolean> => {
-    try {
-      const support = await VideoDecoder.isConfigSupported({
-        codec,
-        optimizeForLatency: true,
-      });
-      return Boolean(support.supported);
-    } catch {
-      return false;
+  const probeKind = async (kind: VideoCodecKind): Promise<boolean> => {
+    const candidates = [CODEC_CONFIGS[kind], ...(CODEC_FALLBACKS[kind] || [])];
+    for (const codec of candidates) {
+      try {
+        const support = await VideoDecoder.isConfigSupported({
+          codec,
+          optimizeForLatency: true,
+        });
+        if (support.supported) {
+          CODEC_CONFIGS[kind] = codec;
+          return true;
+        }
+      } catch {
+        // try next candidate
+      }
     }
+    return false;
   };
   const [h264, h265, av1, vp9] = await Promise.all([
-    probe(CODEC_CONFIGS.H264),
-    probe(CODEC_CONFIGS.H265),
-    probe(CODEC_CONFIGS.AV1),
-    probe(CODEC_CONFIGS.VP9),
+    probeKind('H264'),
+    probeKind('H265'),
+    probeKind('AV1'),
+    probeKind('VP9'),
   ]);
   result.h264 = h264;
   result.h265 = h265;
@@ -52,7 +66,8 @@ export interface MediaDecoderStats {
 
 /**
  * Hardware-accelerated WebCodecs video decoder (H.264 / H.265 / AV1 / VP9) + Canvas renderer.
- * Always draws into (0, 0, canvas.width, canvas.height) to prevent H.265 codedWidth cropping.
+ * Configures explicit codedWidth/codedHeight for H.264/H.265 so Chromium's Windows hardware
+ * decoder does not crop high-DPI desktops to a default 1280x720 visibleRect.
  */
 export class WebCodecsRenderer {
   private decoder: VideoDecoder | null = null;
@@ -60,18 +75,41 @@ export class WebCodecsRenderer {
   private waitingForKey = true;
   private width = 0;
   private height = 0;
+  private expectedWidth = 0;
+  private expectedHeight = 0;
+  private configuredWidth = 0;
+  private configuredHeight = 0;
+  private softwareFallbackCodecs = new Set<VideoCodecKind>();
   private decodedFrames = 0;
   private ctx: CanvasRenderingContext2D | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly onFrameSize?: (width: number, height: number) => void,
+    private readonly onNeedRefresh?: () => void,
   ) {
     this.ctx = canvas.getContext('2d', { alpha: false });
   }
 
   static isSupported(): boolean {
     return typeof window !== 'undefined' && 'VideoDecoder' in window;
+  }
+
+  setExpectedSize(width: number, height: number): void {
+    if (width <= 0 || height <= 0) return;
+    const changed = this.expectedWidth !== width || this.expectedHeight !== height;
+    this.expectedWidth = width;
+    this.expectedHeight = height;
+    if (
+      changed &&
+      this.decoder &&
+      (this.currentCodec === 'H264' || this.currentCodec === 'H265') &&
+      (this.configuredWidth !== width || this.configuredHeight !== height)
+    ) {
+      const codec = this.currentCodec;
+      this.initDecoder(codec);
+      this.onNeedRefresh?.();
+    }
   }
 
   feed(codec: VideoCodecKind, data: Uint8Array, isKey: boolean, timestampUs: number): void {
@@ -103,16 +141,44 @@ export class WebCodecsRenderer {
     this.close();
     this.currentCodec = codec;
     this.waitingForKey = true;
+    const useSoftware = this.softwareFallbackCodecs.has(codec);
 
     const decoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
         try {
           const w = frame.displayWidth || frame.codedWidth;
           const h = frame.displayHeight || frame.codedHeight;
+
+          // Guard against Chromium Windows D3D11 H.264/H.265 visibleRect cropping (e.g. 1280x720 crop on 2560x1600):
+          // if hardware decoder outputs a severely cropped visibleRect vs codedWidth/expectedWidth,
+          // switch this codec to software/no-preference and request a fresh keyframe.
+          if (
+            !useSoftware &&
+            (codec === 'H264' || codec === 'H265') &&
+            ((frame.codedWidth > 0 && w > 0 && frame.codedWidth - w > 64) ||
+              (this.expectedWidth > 0 &&
+                w > 0 &&
+                w < this.expectedWidth * 0.75 &&
+                (frame.codedWidth >= this.expectedWidth * 0.9 ||
+                  Math.abs(w / h - this.expectedWidth / this.expectedHeight) > 0.15)))
+          ) {
+            this.softwareFallbackCodecs.add(codec);
+            window.setTimeout(() => {
+              if (this.currentCodec === codec) {
+                this.initDecoder(codec);
+                this.onNeedRefresh?.();
+              }
+            }, 0);
+            return;
+          }
+
           if (w > 0 && h > 0) {
+            const sizeChanged = this.width !== w || this.height !== h;
             if (this.canvas.width !== w || this.canvas.height !== h) {
               this.canvas.width = w;
               this.canvas.height = h;
+            }
+            if (sizeChanged) {
               this.width = w;
               this.height = h;
               this.onFrameSize?.(w, h);
@@ -131,11 +197,24 @@ export class WebCodecsRenderer {
       },
     });
 
-    decoder.configure({
+    const config: VideoDecoderConfig = {
       codec: CODEC_CONFIGS[codec],
       optimizeForLatency: true,
-      hardwareAcceleration: 'prefer-hardware',
-    });
+      hardwareAcceleration: useSoftware ? 'prefer-software' : 'prefer-hardware',
+    };
+    if (this.expectedWidth > 0 && this.expectedHeight > 0) {
+      config.codedWidth = this.expectedWidth;
+      config.codedHeight = this.expectedHeight;
+      config.displayAspectWidth = this.expectedWidth;
+      config.displayAspectHeight = this.expectedHeight;
+      this.configuredWidth = this.expectedWidth;
+      this.configuredHeight = this.expectedHeight;
+    } else {
+      this.configuredWidth = 0;
+      this.configuredHeight = 0;
+    }
+
+    decoder.configure(config);
     this.decoder = decoder;
   }
 

@@ -27,7 +27,15 @@ import type {
   TransportPreference,
 } from '@/types';
 import type { I18nKey } from '@/i18n';
-import type { TouchInputMode, WebClientPreferences } from '@/services/preferences';
+import {
+  type CustomVideoPolicyPrefs,
+  type TouchInputMode,
+  type WebClientPreferences,
+  getSavedPassword,
+  removeSavedPassword,
+  savePeerPassword,
+  savePreferences,
+} from '@/services/preferences';
 import { mapBrowserKeyEvent } from '@/protocol/keymap';
 import {
   type AuthPromptState,
@@ -71,6 +79,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [remoteClosedReason, setRemoteClosedReason] = useState<string | null>(null);
   const [authState, setAuthState] = useState<AuthPromptState | null>(null);
   const [passwordInput, setPasswordInput] = useState('');
+  const [rememberPassword, setRememberPassword] = useState(true);
+  const pendingPasswordRef = useRef<string>('');
 
   const [showHud, setShowHud] = useState(true);
   const [showMenu, setShowMenu] = useState(false);
@@ -83,7 +93,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [scaleMode, setScaleMode] = useState<'fit' | 'original'>('fit');
   const [touchMode, setTouchMode] = useState<TouchInputMode>(preferences.defaultTouchMode);
   const [codecPref, setCodecPref] = useState<CodecPreference>('auto');
-  const [qualityPref, setQualityPref] = useState<QualityPreset>('balanced');
+  const [qualityPref, setQualityPref] = useState<QualityPreset | 'custom'>('balanced');
+  const [customPolicy, setCustomPolicy] = useState<CustomVideoPolicyPrefs>(
+    preferences.customVideoPolicy,
+  );
 
   const [displays, setDisplays] = useState<DisplaySummary[]>([]);
   const [currentDisplay, setCurrentDisplay] = useState(0);
@@ -134,8 +147,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     setAuthState(null);
     setRoute('connecting');
 
+    const effectiveTarget: ConnectTarget = {
+      ...target,
+      password: target.password || getSavedPassword(target.id),
+    };
     const session = new RustDeskWebSession(
-      target,
+      effectiveTarget,
       serverConfig,
       authToken,
       clientDisplayName,
@@ -146,6 +163,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           setRoute(nextRoute);
         },
         onPeerInfo: (info) => {
+          if (pendingPasswordRef.current) {
+            if (rememberPassword) {
+              savePeerPassword(target.id, pendingPasswordRef.current);
+            }
+            pendingPasswordRef.current = '';
+          }
           setConnected(true);
           setAuthState(null);
           setErrorText(null);
@@ -156,6 +179,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           onRouteResolved(route, info.hostname);
         },
         onAuthState: (state) => {
+          if (state?.error) {
+            removeSavedPassword(target.id);
+            pendingPasswordRef.current = '';
+          }
           setAuthState(state);
         },
         onFrameSize: (w, h) => {
@@ -355,6 +382,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const handlePasswordSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!passwordInput) return;
+    pendingPasswordRef.current = passwordInput;
     setStatusText('正在验证密码...');
     void sessionRef.current?.submitPassword(passwordInput);
     setPasswordInput('');
@@ -578,7 +606,202 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                       : t.qualityLow}
                 </button>
               ))}
+              <button
+                type="button"
+                className={`gem-chip ${qualityPref === 'custom' ? 'is-active' : ''}`}
+                style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                onClick={() => setQualityPref('custom')}
+              >
+                {t.qualityCustom}
+              </button>
             </div>
+
+            {qualityPref === 'custom' && (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 14,
+                  background: 'rgba(255,255,255,0.04)',
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span style={{ color: 'var(--md-text-2)' }}>{t.minFps}</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={customPolicy.unlockHighFps ? 240 : 120}
+                      value={customPolicy.minFps}
+                      onChange={(e) =>
+                        setCustomPolicy((p) => ({
+                          ...p,
+                          minFps: Math.max(5, Math.min(p.maxFps, Number(e.target.value) || 5)),
+                        }))
+                      }
+                      style={{
+                        height: 30,
+                        padding: '0 8px',
+                        borderRadius: 10,
+                        border: '1px solid var(--md-card-outline)',
+                        background: 'var(--md-surface-container-high)',
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span style={{ color: 'var(--md-text-2)' }}>{t.maxFps}</span>
+                    <input
+                      type="number"
+                      min={customPolicy.minFps}
+                      max={customPolicy.unlockHighFps ? 240 : 120}
+                      step={customPolicy.unlockHighFps ? 5 : 1}
+                      value={customPolicy.maxFps}
+                      onChange={(e) => {
+                        const cap = customPolicy.unlockHighFps ? 240 : 120;
+                        setCustomPolicy((p) => ({
+                          ...p,
+                          maxFps: Math.max(p.minFps, Math.min(cap, Number(e.target.value) || 60)),
+                        }));
+                      }}
+                      style={{
+                        height: 30,
+                        padding: '0 8px',
+                        borderRadius: 10,
+                        border: '1px solid var(--md-card-outline)',
+                        background: 'var(--md-surface-container-high)',
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </label>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={customPolicy.unlockHighFps}
+                    onChange={(e) => {
+                      const unlock = e.target.checked;
+                      setCustomPolicy((p) => ({
+                        ...p,
+                        unlockHighFps: unlock,
+                        maxFps: unlock ? p.maxFps : Math.min(120, p.maxFps),
+                        minFps: unlock ? p.minFps : Math.min(120, p.minFps),
+                      }));
+                    }}
+                    style={{ accentColor: 'var(--md-primary)' }}
+                  />
+                  <span>{t.unlock240Fps}</span>
+                </label>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span style={{ color: 'var(--md-text-2)' }}>{t.targetBitrate}</span>
+                    <input
+                      type="number"
+                      min={200}
+                      max={100000}
+                      step={500}
+                      value={customPolicy.targetBitrateKbps}
+                      onChange={(e) => {
+                        const v = Math.max(200, Math.min(100000, Number(e.target.value) || 200));
+                        setCustomPolicy((p) => ({
+                          ...p,
+                          targetBitrateKbps: v,
+                          referenceBitrateKbps: p.followTargetBitrate
+                            ? v
+                            : Math.min(v, p.referenceBitrateKbps),
+                        }));
+                      }}
+                      style={{
+                        height: 30,
+                        padding: '0 8px',
+                        borderRadius: 10,
+                        border: '1px solid var(--md-card-outline)',
+                        background: 'var(--md-surface-container-high)',
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span style={{ color: 'var(--md-text-2)' }}>{t.referenceBitrate}</span>
+                    <input
+                      type="number"
+                      min={200}
+                      max={customPolicy.targetBitrateKbps}
+                      step={500}
+                      value={customPolicy.referenceBitrateKbps}
+                      onChange={(e) => {
+                        const v = Math.max(
+                          200,
+                          Math.min(customPolicy.targetBitrateKbps, Number(e.target.value) || 200),
+                        );
+                        setCustomPolicy((p) => ({
+                          ...p,
+                          referenceBitrateKbps: v,
+                          followTargetBitrate: false,
+                        }));
+                      }}
+                      style={{
+                        height: 30,
+                        padding: '0 8px',
+                        borderRadius: 10,
+                        border: '1px solid var(--md-card-outline)',
+                        background: 'var(--md-surface-container-high)',
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={customPolicy.followTargetBitrate}
+                      onChange={(e) => {
+                        const follow = e.target.checked;
+                        setCustomPolicy((p) => ({
+                          ...p,
+                          followTargetBitrate: follow,
+                          referenceBitrateKbps: follow
+                            ? p.targetBitrateKbps
+                            : p.referenceBitrateKbps,
+                        }));
+                      }}
+                      style={{ accentColor: 'var(--md-primary)' }}
+                    />
+                    <span>{t.followTarget}</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ height: 28, padding: '0 12px', fontSize: 12 }}
+                    onClick={() => {
+                      const nextPrefs: WebClientPreferences = {
+                        ...preferences,
+                        customVideoPolicy: customPolicy,
+                      };
+                      savePreferences(nextPrefs);
+                      sessionRef.current?.setCustomVideoPolicy({
+                        targetBitrateKbps: customPolicy.targetBitrateKbps,
+                        referenceBitrateKbps: customPolicy.followTargetBitrate
+                          ? customPolicy.targetBitrateKbps
+                          : customPolicy.referenceBitrateKbps,
+                        minFps: customPolicy.minFps,
+                        maxFps: customPolicy.maxFps,
+                      });
+                    }}
+                  >
+                    {t.applyPolicy}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: 6 }}>
               <button
@@ -656,7 +879,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       <input
         ref={imeInputRef}
         type="text"
-        aria-hidden="true"
+        tabIndex={-1}
         style={{
           position: 'fixed',
           opacity: 0,
@@ -736,16 +959,37 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </p>
 
             {authState.mode === 'both' && (
-              <div className="field-group">
-                <label>{t.devicePassword}</label>
-                <input
-                  type="password"
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder={t.enterPasswordPlaceholder}
-                  autoFocus
-                />
-              </div>
+              <>
+                <div className="field-group">
+                  <label>{t.devicePassword}</label>
+                  <input
+                    type="password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder={t.enterPasswordPlaceholder}
+                    autoFocus
+                  />
+                </div>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 13,
+                    color: 'var(--md-text-2)',
+                    marginBottom: 14,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={rememberPassword}
+                    onChange={(e) => setRememberPassword(e.target.checked)}
+                    style={{ accentColor: 'var(--md-primary)' }}
+                  />
+                  <span>{t.rememberPassword}</span>
+                </label>
+              </>
             )}
 
             <div className="dialog-actions">
