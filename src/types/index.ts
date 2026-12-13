@@ -8,6 +8,8 @@ export type CodecPreference = 'auto' | 'av1' | 'h265' | 'h264' | 'vp9';
 
 export type QualityPreset = 'balanced' | 'best' | 'low';
 
+export type QualitySelection = QualityPreset | 'custom';
+
 export type ActiveRouteKind =
   | 'connecting'
   | 'webrtc-p2p'
@@ -64,6 +66,12 @@ export interface SessionMetrics {
   bitrateKbps: number;
   rttMs: number;
   relayHost?: string;
+  encoderFps?: number;
+  targetBitrateKbps?: number;
+  referenceBitrateKbps?: number;
+  hostCodec?: string;
+  lossPercent?: number;
+  decodeQueueSize?: number;
 }
 
 export interface RemoteClipboardPayload {

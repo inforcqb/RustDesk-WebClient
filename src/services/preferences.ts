@@ -1,4 +1,24 @@
+import type { QualitySelection } from '@/types';
+
 export type TouchInputMode = 'direct' | 'native' | 'trackpad';
+
+export const MIN_CUSTOM_BITRATE_KBPS = 200;
+export const MAX_CUSTOM_BITRATE_KBPS = 150000;
+
+/**
+ * Computes the default reference bitrate (60% of target, snapped to 50/100 kb/s steps),
+ * matching the native Flutter client's `defaultReferenceBitrate` logic.
+ */
+export function computeDefaultReferenceBitrate(targetKbps: number): number {
+  const clamped = Math.max(
+    MIN_CUSTOM_BITRATE_KBPS,
+    Math.min(MAX_CUSTOM_BITRATE_KBPS, Math.round(targetKbps)),
+  );
+  const raw = Math.round(clamped * 0.6);
+  const step = raw < 1000 ? 50 : 100;
+  const snapped = Math.round(raw / step) * step;
+  return Math.max(MIN_CUSTOM_BITRATE_KBPS, Math.min(clamped, snapped));
+}
 
 export interface CustomVideoPolicyPrefs {
   targetBitrateKbps: number;
@@ -13,6 +33,7 @@ export interface WebClientPreferences {
   appendWebClientSuffix: boolean;
   autoClipboardSync: boolean;
   defaultTouchMode: TouchInputMode;
+  defaultQuality: QualitySelection;
   customVideoPolicy: CustomVideoPolicyPrefs;
 }
 
@@ -20,8 +41,8 @@ const PREFS_KEY = 'rwc_preferences_v1';
 const SAVED_PW_KEY = 'rwc_saved_passwords_v1';
 
 const DEFAULT_CUSTOM_POLICY: CustomVideoPolicyPrefs = {
-  targetBitrateKbps: 8000,
-  referenceBitrateKbps: 8000,
+  targetBitrateKbps: 6000,
+  referenceBitrateKbps: 3600,
   followTargetBitrate: true,
   minFps: 15,
   maxFps: 60,
@@ -32,6 +53,7 @@ const DEFAULT_PREFS: WebClientPreferences = {
   appendWebClientSuffix: true,
   autoClipboardSync: false,
   defaultTouchMode: 'direct',
+  defaultQuality: 'balanced',
   customVideoPolicy: { ...DEFAULT_CUSTOM_POLICY },
 };
 
@@ -41,9 +63,27 @@ export function loadPreferences(): WebClientPreferences {
     if (!raw) return { ...DEFAULT_PREFS, customVideoPolicy: { ...DEFAULT_CUSTOM_POLICY } };
     const parsed = JSON.parse(raw);
     const cp = parsed.customVideoPolicy || {};
-    const target = Number(cp.targetBitrateKbps) || DEFAULT_CUSTOM_POLICY.targetBitrateKbps;
+    const rawTarget = Number(cp.targetBitrateKbps) || DEFAULT_CUSTOM_POLICY.targetBitrateKbps;
+    const target = Math.max(
+      MIN_CUSTOM_BITRATE_KBPS,
+      Math.min(MAX_CUSTOM_BITRATE_KBPS, Math.round(rawTarget)),
+    );
     const follow = typeof cp.followTargetBitrate === 'boolean' ? cp.followTargetBitrate : true;
-    const ref = follow ? target : Number(cp.referenceBitrateKbps) || target;
+    const ref = follow
+      ? computeDefaultReferenceBitrate(target)
+      : Math.max(
+          MIN_CUSTOM_BITRATE_KBPS,
+          Math.min(target, Math.round(Number(cp.referenceBitrateKbps) || computeDefaultReferenceBitrate(target))),
+        );
+    const minFps = Math.max(5, Math.min(240, Math.round(Number(cp.minFps) || DEFAULT_CUSTOM_POLICY.minFps)));
+    const maxFps = Math.max(minFps, Math.min(240, Math.round(Number(cp.maxFps) || DEFAULT_CUSTOM_POLICY.maxFps)));
+    const defaultQuality: QualitySelection =
+      parsed.defaultQuality === 'best' ||
+      parsed.defaultQuality === 'low' ||
+      parsed.defaultQuality === 'custom' ||
+      parsed.defaultQuality === 'balanced'
+        ? parsed.defaultQuality
+        : DEFAULT_PREFS.defaultQuality;
     return {
       appendWebClientSuffix:
         typeof parsed.appendWebClientSuffix === 'boolean'
@@ -57,12 +97,13 @@ export function loadPreferences(): WebClientPreferences {
         parsed.defaultTouchMode === 'trackpad' || parsed.defaultTouchMode === 'native'
           ? parsed.defaultTouchMode
           : DEFAULT_PREFS.defaultTouchMode,
+      defaultQuality,
       customVideoPolicy: {
-        targetBitrateKbps: Math.max(200, Math.min(100000, Math.round(target))),
-        referenceBitrateKbps: Math.max(200, Math.min(target, Math.round(ref))),
+        targetBitrateKbps: target,
+        referenceBitrateKbps: ref,
         followTargetBitrate: follow,
-        minFps: Math.max(5, Math.min(240, Math.round(Number(cp.minFps) || DEFAULT_CUSTOM_POLICY.minFps))),
-        maxFps: Math.max(5, Math.min(240, Math.round(Number(cp.maxFps) || DEFAULT_CUSTOM_POLICY.maxFps))),
+        minFps,
+        maxFps,
         unlockHighFps: Boolean(cp.unlockHighFps),
       },
     };

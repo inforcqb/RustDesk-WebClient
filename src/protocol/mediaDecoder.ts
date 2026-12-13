@@ -1,3 +1,5 @@
+import { rwcLog } from '@/services/logger';
+
 export type VideoCodecKind = 'H264' | 'H265' | 'AV1' | 'VP9';
 
 // Level 5.1 strings so 2560x1600 / 4K streams do not get clamped to Level 4.0 (1280x720 / 1080p)
@@ -54,6 +56,7 @@ export async function probeSupportedVideoCodecs(): Promise<SupportedVideoCodecs>
   result.h265 = h265;
   result.av1 = av1;
   result.vp9 = vp9;
+  rwcLog.info('decoder', 'Probed WebCodecs support', result);
   return result;
 }
 
@@ -62,6 +65,7 @@ export interface MediaDecoderStats {
   width: number;
   height: number;
   decodedFrames: number;
+  decodeQueueSize: number;
 }
 
 /**
@@ -81,6 +85,7 @@ export class WebCodecsRenderer {
   private configuredHeight = 0;
   private softwareFallbackCodecs = new Set<VideoCodecKind>();
   private decodedFrames = 0;
+  private lastRefreshRequestAt = 0;
   private ctx: CanvasRenderingContext2D | null = null;
 
   constructor(
@@ -112,6 +117,14 @@ export class WebCodecsRenderer {
     }
   }
 
+  private requestRefreshThrottled(reason: string): void {
+    const now = performance.now();
+    if (now - this.lastRefreshRequestAt < 1000) return;
+    this.lastRefreshRequestAt = now;
+    rwcLog.warn('decoder', `Requesting keyframe refresh (${reason})`);
+    this.onNeedRefresh?.();
+  }
+
   feed(codec: VideoCodecKind, data: Uint8Array, isKey: boolean, timestampUs: number): void {
     if (!WebCodecsRenderer.isSupported() || data.length === 0) return;
 
@@ -119,6 +132,12 @@ export class WebCodecsRenderer {
       this.initDecoder(codec);
     }
     if (!this.decoder || this.decoder.state !== 'configured') return;
+
+    if (!isKey && this.decoder.decodeQueueSize >= 4) {
+      this.waitingForKey = true;
+      this.requestRefreshThrottled(`decodeQueueSize=${this.decoder.decodeQueueSize}`);
+      return;
+    }
 
     if (this.waitingForKey) {
       if (!isKey) return;
@@ -132,8 +151,10 @@ export class WebCodecsRenderer {
         data,
       });
       this.decoder.decode(chunk);
-    } catch {
+    } catch (err) {
+      rwcLog.warn('decoder', `decode() threw on ${codec} (key=${isKey})`, err);
       this.waitingForKey = true;
+      this.requestRefreshThrottled('decode throw');
     }
   }
 
@@ -162,11 +183,18 @@ export class WebCodecsRenderer {
                 (frame.codedWidth >= this.expectedWidth * 0.9 ||
                   Math.abs(w / h - this.expectedWidth / this.expectedHeight) > 0.15)))
           ) {
+            rwcLog.warn('decoder', `Detected cropped hardware output on ${codec}, switching to software fallback`, {
+              displayWidth: w,
+              displayHeight: h,
+              codedWidth: frame.codedWidth,
+              expectedWidth: this.expectedWidth,
+              expectedHeight: this.expectedHeight,
+            });
             this.softwareFallbackCodecs.add(codec);
             window.setTimeout(() => {
               if (this.currentCodec === codec) {
                 this.initDecoder(codec);
-                this.onNeedRefresh?.();
+                this.requestRefreshThrottled('software fallback');
               }
             }, 0);
             return;
@@ -192,8 +220,10 @@ export class WebCodecsRenderer {
           frame.close();
         }
       },
-      error: () => {
+      error: (err) => {
+        rwcLog.error('decoder', `VideoDecoder error on ${codec}`, err);
         this.waitingForKey = true;
+        this.requestRefreshThrottled(`decoder error on ${codec}`);
       },
     });
 
@@ -214,6 +244,11 @@ export class WebCodecsRenderer {
       this.configuredHeight = 0;
     }
 
+    rwcLog.info('decoder', `Configured ${codec} decoder`, {
+      codec: config.codec,
+      hw: config.hardwareAcceleration,
+      expected: this.expectedWidth > 0 ? `${this.expectedWidth}x${this.expectedHeight}` : 'auto',
+    });
     decoder.configure(config);
     this.decoder = decoder;
   }
@@ -224,6 +259,7 @@ export class WebCodecsRenderer {
       width: this.width,
       height: this.height,
       decodedFrames: this.decodedFrames,
+      decodeQueueSize: this.decoder?.decodeQueueSize ?? 0,
     };
   }
 

@@ -1,4 +1,4 @@
-// Maps browser KeyboardEvent.key / code to RustDesk `hbb.ControlKey` enum values (message.proto).
+// Maps browser KeyboardEvent.key / code to RustDesk `hbb.ControlKey` enum values (message.proto:263-348).
 const CONTROL_KEY_MAP: Record<string, number> = {
   Alt: 1,
   AltLeft: 1,
@@ -35,15 +35,37 @@ const CONTROL_KEY_MAP: Record<string, number> = {
   Space: 30,
   Tab: 31,
   ArrowUp: 32,
-  AltRight: 39,
-  ControlRight: 40,
-  MetaRight: 41,
-  ShiftRight: 42,
-  Insert: 44,
-  PrintScreen: 45,
-  ScrollLock: 46,
-  Pause: 47,
-  NumLock: 48,
+  // Numpad 0..9
+  Numpad0: 33,
+  Numpad1: 34,
+  Numpad2: 35,
+  Numpad3: 36,
+  Numpad4: 37,
+  Numpad5: 38,
+  Numpad6: 39,
+  Numpad7: 40,
+  Numpad8: 41,
+  Numpad9: 42,
+  Pause: 46,
+  PrintScreen: 57, // ControlKey.Snapshot
+  Insert: 58,
+  ScrollLock: 62, // ControlKey.Scroll
+  NumLock: 63,
+  MetaRight: 64, // ControlKey.RWin
+  ContextMenu: 65, // ControlKey.Apps
+  NumpadMultiply: 66,
+  NumpadAdd: 67,
+  NumpadSubtract: 68,
+  NumpadDecimal: 69,
+  NumpadDivide: 70,
+  NumpadEqual: 71,
+  NumpadEnter: 72,
+  ShiftRight: 73, // ControlKey.RShift
+  ControlRight: 74, // ControlKey.RControl
+  AltRight: 75, // ControlKey.RAlt
+  AudioVolumeMute: 76,
+  AudioVolumeUp: 77,
+  AudioVolumeDown: 78,
 };
 
 export interface RustDeskKeyPayload {
@@ -87,4 +109,5 @@ export function mapBrowserKeyEvent(e: {
   return null;
 }
 
-export const CTRL_ALT_DEL_CONTROL_KEY = 49; // ControlKey.CtrlAltDel in message.proto
+export const CTRL_ALT_DEL_CONTROL_KEY = 100; // ControlKey.CtrlAltDel in message.proto
+export const LOCK_SCREEN_CONTROL_KEY = 101; // ControlKey.LockScreen in message.proto

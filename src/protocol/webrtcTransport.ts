@@ -1,4 +1,5 @@
 import type { ActiveRouteKind } from '@/types';
+import { rwcLog } from '@/services/logger';
 
 const MAX_FRAGMENT_PAYLOAD = 60_000;
 const FRAG_END = 0;
@@ -97,6 +98,7 @@ export class BrowserWebRtcTransport {
     this.dc.onopen = async () => {
       if (this.closed) return;
       const route = await this.detectRouteKind();
+      rwcLog.info('webrtc', `DataChannel opened (${route})`);
       this.callbacks.onOpen(route);
     };
 
@@ -107,6 +109,7 @@ export class BrowserWebRtcTransport {
 
     this.dc.onclose = () => {
       if (!this.closed) {
+        rwcLog.warn('webrtc', 'DataChannel closed');
         this.callbacks.onClose('WebRTC DataChannel closed');
       }
     };
@@ -119,6 +122,7 @@ export class BrowserWebRtcTransport {
 
     this.pc.onconnectionstatechange = () => {
       if (this.closed) return;
+      rwcLog.info('webrtc', `PeerConnection state -> ${this.pc.connectionState}`);
       if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
         this.callbacks.onClose(`WebRTC ${this.pc.connectionState}`);
       }

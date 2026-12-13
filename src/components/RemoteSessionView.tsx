@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeftRight,
   Clipboard,
+  Crosshair,
   Fingerprint,
   Hand,
   Keyboard,
@@ -12,6 +13,7 @@ import {
   MousePointer2,
   Power,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
   Volume2,
@@ -22,16 +24,21 @@ import type {
   CodecPreference,
   ConnectTarget,
   QualityPreset,
+  QualitySelection,
   RemoteClipboardPayload,
   ServerConfig,
   SessionMetrics,
   TransportPreference,
 } from '@/types';
 import type { I18nKey } from '@/i18n';
+import { rwcLog } from '@/services/logger';
 import {
   type CustomVideoPolicyPrefs,
+  MAX_CUSTOM_BITRATE_KBPS,
+  MIN_CUSTOM_BITRATE_KBPS,
   type TouchInputMode,
   type WebClientPreferences,
+  computeDefaultReferenceBitrate,
   getSavedPassword,
   removeSavedPassword,
   savePeerPassword,
@@ -41,6 +48,7 @@ import { mapBrowserKeyEvent } from '@/protocol/keymap';
 import {
   type AuthPromptState,
   type DisplaySummary,
+  type PolicyReplyInfo,
   RustDeskWebSession,
 } from '@/protocol/session';
 import { KvmClipboardDialog } from './KvmClipboardDialog';
@@ -96,13 +104,24 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [canvasPan, setCanvasPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [touchMode, setTouchMode] = useState<TouchInputMode>(preferences.defaultTouchMode);
   const [codecPref, setCodecPref] = useState<CodecPreference>('auto');
-  const [qualityPref, setQualityPref] = useState<QualityPreset | 'custom'>('balanced');
+  const [qualityPref, setQualityPref] = useState<QualitySelection>(
+    preferences.defaultQuality || 'balanced',
+  );
   const [customPolicy, setCustomPolicy] = useState<CustomVideoPolicyPrefs>(
     preferences.customVideoPolicy,
   );
+  const [policyStatus, setPolicyStatus] = useState<PolicyReplyInfo | null>(null);
+  const [sessionAttempt, setSessionAttempt] = useState(0);
+  const [peerSupportsMultiTouch, setPeerSupportsMultiTouch] = useState(false);
+  const [peerSupportsPen, setPeerSupportsPen] = useState(false);
+  const [keyboardAllowed, setKeyboardAllowed] = useState(true);
+  const [remoteCursor, setRemoteCursor] = useState<string>('default');
+  const [pointerLocked, setPointerLocked] = useState(false);
+  const [touchNotice, setTouchNotice] = useState<string | null>(null);
 
   const [displays, setDisplays] = useState<DisplaySummary[]>([]);
   const [currentDisplay, setCurrentDisplay] = useState(0);
+  const routeRef = useRef<ActiveRouteKind>('connecting');
   const [peerHostname, setPeerHostname] = useState(target.alias || target.id);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
@@ -139,6 +158,45 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   useEffect(() => {
     canvasZoomRef.current = canvasZoom;
   }, [canvasZoom]);
+
+  useEffect(() => {
+    routeRef.current = route;
+  }, [route]);
+
+  // Release stuck touch contacts / mouse buttons / modifier keys whenever browser window loses focus or hides
+  useEffect(() => {
+    const releaseLocalAndRemote = (reason: string) => {
+      if (activeTouchesRef.current.size > 0) {
+        rwcLog.debug('input', `Clearing ${activeTouchesRef.current.size} local touch(es) on ${reason}`);
+        activeTouchesRef.current.clear();
+      }
+      pinchRef.current = null;
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      sessionRef.current?.releaseAllInputs();
+    };
+    const onBlur = () => releaseLocalAndRemote('window blur');
+    const onVisibility = () => {
+      if (document.hidden) releaseLocalAndRemote('visibility hidden');
+    };
+    const onPointerLockChange = () => {
+      const locked = document.pointerLockElement === canvasRef.current;
+      setPointerLocked(locked);
+      if (!locked) {
+        releaseLocalAndRemote('pointerlock exit');
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+    };
+  }, []);
 
   // Block native browser pinch-zoom and overscroll on the remote viewport (Chrome Android & iOS Safari)
   useEffect(() => {
@@ -183,6 +241,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     setRemoteClosedReason(null);
     setAuthState(null);
     setRoute('connecting');
+    setKeyboardAllowed(true);
+    setPolicyStatus(null);
+    setRemoteCursor('default');
+    activeTouchesRef.current.clear();
 
     const effectiveTarget: ConnectTarget = {
       ...target,
@@ -213,7 +275,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           setPeerHostname(info.hostname || target.alias || target.id);
           setDisplays(info.displays);
           setCurrentDisplay(info.currentDisplay);
-          onRouteResolved(route, info.hostname);
+          setPeerSupportsMultiTouch(info.supportsMultiTouch);
+          setPeerSupportsPen(info.supportsPen);
+          if (!info.supportsMultiTouch) {
+            setTouchMode((prev) => {
+              if (prev === 'native') {
+                rwcLog.info('input', 'Peer does not advertise multi_touch; falling back to direct mode');
+                setTouchNotice(t.nativeTouchUnsupported);
+                window.setTimeout(() => setTouchNotice(null), 4000);
+                return 'direct';
+              }
+              return prev;
+            });
+          }
+          onRouteResolved(routeRef.current, info.hostname);
         },
         onAuthState: (state) => {
           if (state?.error) {
@@ -239,10 +314,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             void navigator.clipboard?.writeText(payload.text).catch(() => {});
           }
         },
+        onDisplaysChanged: (nextDisplays, nextCurrent) => {
+          setDisplays(nextDisplays);
+          setCurrentDisplay(nextCurrent);
+        },
+        onPermissionChanged: (perm, enabled) => {
+          if (perm === 'keyboard') {
+            setKeyboardAllowed(enabled);
+          }
+        },
+        onPolicyReply: (reply) => {
+          setPolicyStatus(reply);
+        },
+        onCursorChange: (cssCursor) => {
+          setRemoteCursor(cssCursor);
+        },
         onError: (msg) => {
           setErrorText(msg);
         },
         onClosed: (reason, remoteInitiated) => {
+          activeTouchesRef.current.clear();
           setConnected(false);
           setStatusText(reason);
           if (remoteInitiated) {
@@ -250,16 +341,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           }
         },
       },
+      {
+        quality: qualityPref,
+        customPolicy,
+      },
     );
     sessionRef.current = session;
     void session.start();
 
     return () => {
+      activeTouchesRef.current.clear();
       session.close();
       sessionRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target.id, target.transport]);
+  }, [target.id, target.transport, sessionAttempt]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -338,10 +434,38 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   };
 
+  const extractPenButtons = (e: React.PointerEvent<HTMLCanvasElement>): number => {
+    let bits = 0;
+    if ((e.buttons & 2) !== 0) bits |= 0x01; // barrel button
+    if ((e.buttons & 32) !== 0) bits |= 0x02 | 0x04; // eraser + inverted
+    return bits;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     sessionRef.current?.unlockAudio();
     canvasRef.current?.focus();
-    canvasRef.current?.setPointerCapture(e.pointerId);
+    if (!pointerLocked) {
+      try {
+        canvasRef.current?.setPointerCapture(e.pointerId);
+      } catch {}
+    }
+
+    if (e.pointerType === 'pen' && peerSupportsPen) {
+      const { nx, ny } = toNormalizedCanvasCoords(e.clientX, e.clientY);
+      sessionRef.current?.sendPenEvent({
+        display: currentDisplay,
+        phase: 1,
+        x: nx,
+        y: ny,
+        pressure: e.pressure,
+        tiltX: e.tiltX,
+        tiltY: e.tiltY,
+        rotation: e.twist || -1,
+        buttons: extractPenButtons(e),
+        inRange: true,
+      });
+      return;
+    }
 
     if (e.pointerType !== 'touch') {
       const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
@@ -390,7 +514,31 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'pen' && peerSupportsPen) {
+      const { nx, ny } = toNormalizedCanvasCoords(e.clientX, e.clientY);
+      const inContact = e.buttons !== 0 || e.pressure > 0;
+      sessionRef.current?.sendPenEvent({
+        display: currentDisplay,
+        phase: inContact ? 2 : 5, // MOVE or HOVER
+        x: nx,
+        y: ny,
+        pressure: e.pressure,
+        tiltX: e.tiltX,
+        tiltY: e.tiltY,
+        rotation: e.twist || -1,
+        buttons: extractPenButtons(e),
+        inRange: true,
+      });
+      return;
+    }
+
     if (e.pointerType !== 'touch') {
+      if (pointerLocked) {
+        if (e.movementX !== 0 || e.movementY !== 0) {
+          sessionRef.current?.sendMouseMoveRelative(e.movementX, e.movementY);
+        }
+        return;
+      }
       const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
       sessionRef.current?.sendMouseMove(x, y);
       return;
@@ -461,6 +609,24 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     clearLongPress();
+    if (e.pointerType === 'pen' && peerSupportsPen) {
+      const { nx, ny } = toNormalizedCanvasCoords(e.clientX, e.clientY);
+      const canceled = e.type === 'pointercancel';
+      sessionRef.current?.sendPenEvent({
+        display: currentDisplay,
+        phase: canceled ? 4 : 3,
+        x: nx,
+        y: ny,
+        pressure: 0,
+        tiltX: e.tiltX,
+        tiltY: e.tiltY,
+        rotation: e.twist || -1,
+        buttons: extractPenButtons(e),
+        inRange: !canceled,
+      });
+      return;
+    }
+
     if (e.pointerType !== 'touch') {
       const { x, y } = toRemoteDesktopCoords(e.clientX, e.clientY);
       sessionRef.current?.sendMouseButton(e.button, false, x, y);
@@ -566,6 +732,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {routeLabel}
         </span>
 
+        {connected && !keyboardAllowed && (
+          <span className="status-pill is-relay" title={t.viewOnly}>
+            {t.viewOnly}
+          </span>
+        )}
+
         {connected && (
           <button
             type="button"
@@ -636,10 +808,19 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           onClick={() => {
             setTouchMode((m) => {
               if (m === 'native') {
-                sessionRef.current?.sendMultiTouchFrame(currentDisplay, [], true);
+                activeTouchesRef.current.clear();
+                sessionRef.current?.releaseAllInputs(currentDisplay);
                 return 'trackpad';
               }
-              return m === 'direct' ? 'native' : 'direct';
+              if (m === 'direct') {
+                if (!peerSupportsMultiTouch) {
+                  setTouchNotice(t.nativeTouchUnsupported);
+                  window.setTimeout(() => setTouchNotice(null), 3500);
+                  return 'trackpad';
+                }
+                return 'native';
+              }
+              return 'direct';
             });
           }}
         >
@@ -666,6 +847,27 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             {canvasZoom.toFixed(1)}×
           </button>
         )}
+
+        <button
+          type="button"
+          className="icon-btn"
+          style={
+            pointerLocked
+              ? { background: 'var(--md-primary-container)', color: 'var(--md-on-primary-container)' }
+              : undefined
+          }
+          title={pointerLocked ? t.pointerLockActive : t.pointerLock}
+          onClick={() => {
+            if (pointerLocked) {
+              document.exitPointerLock?.();
+            } else {
+              canvasRef.current?.focus();
+              void (canvasRef.current as any)?.requestPointerLock?.();
+            }
+          }}
+        >
+          <Crosshair size={16} />
+        </button>
 
         <button
           type="button"
@@ -773,6 +975,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   style={{ height: 28, padding: '0 10px', fontSize: 12 }}
                   onClick={() => {
                     setQualityPref(q);
+                    savePreferences({
+                      ...preferences,
+                      defaultQuality: q,
+                      customVideoPolicy: customPolicy,
+                    });
                     sessionRef.current?.setQualityPreset(q);
                   }}
                 >
@@ -880,17 +1087,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     <span style={{ color: 'var(--md-text-2)' }}>{t.targetBitrate}</span>
                     <input
                       type="number"
-                      min={200}
-                      max={100000}
+                      min={MIN_CUSTOM_BITRATE_KBPS}
+                      max={MAX_CUSTOM_BITRATE_KBPS}
                       step={500}
                       value={customPolicy.targetBitrateKbps}
                       onChange={(e) => {
-                        const v = Math.max(200, Math.min(100000, Number(e.target.value) || 200));
+                        const v = Math.max(
+                          MIN_CUSTOM_BITRATE_KBPS,
+                          Math.min(MAX_CUSTOM_BITRATE_KBPS, Number(e.target.value) || MIN_CUSTOM_BITRATE_KBPS),
+                        );
                         setCustomPolicy((p) => ({
                           ...p,
                           targetBitrateKbps: v,
                           referenceBitrateKbps: p.followTargetBitrate
-                            ? v
+                            ? computeDefaultReferenceBitrate(v)
                             : Math.min(v, p.referenceBitrateKbps),
                         }));
                       }}
@@ -946,7 +1156,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                           ...p,
                           followTargetBitrate: follow,
                           referenceBitrateKbps: follow
-                            ? p.targetBitrateKbps
+                            ? computeDefaultReferenceBitrate(p.targetBitrateKbps)
                             : p.referenceBitrateKbps,
                         }));
                       }}
@@ -959,24 +1169,43 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     className="btn-primary"
                     style={{ height: 28, padding: '0 12px', fontSize: 12 }}
                     onClick={() => {
+                      const effectiveRef = customPolicy.followTargetBitrate
+                        ? computeDefaultReferenceBitrate(customPolicy.targetBitrateKbps)
+                        : Math.min(customPolicy.targetBitrateKbps, customPolicy.referenceBitrateKbps);
+                      const normalizedPolicy: CustomVideoPolicyPrefs = {
+                        ...customPolicy,
+                        referenceBitrateKbps: effectiveRef,
+                      };
+                      setCustomPolicy(normalizedPolicy);
                       const nextPrefs: WebClientPreferences = {
                         ...preferences,
-                        customVideoPolicy: customPolicy,
+                        defaultQuality: 'custom',
+                        customVideoPolicy: normalizedPolicy,
                       };
                       savePreferences(nextPrefs);
                       sessionRef.current?.setCustomVideoPolicy({
-                        targetBitrateKbps: customPolicy.targetBitrateKbps,
-                        referenceBitrateKbps: customPolicy.followTargetBitrate
-                          ? customPolicy.targetBitrateKbps
-                          : customPolicy.referenceBitrateKbps,
-                        minFps: customPolicy.minFps,
-                        maxFps: customPolicy.maxFps,
+                        targetBitrateKbps: normalizedPolicy.targetBitrateKbps,
+                        referenceBitrateKbps: normalizedPolicy.referenceBitrateKbps,
+                        minFps: normalizedPolicy.minFps,
+                        maxFps: normalizedPolicy.maxFps,
                       });
                     }}
                   >
                     {t.applyPolicy}
                   </button>
                 </div>
+                {policyStatus && (
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: policyStatus.accepted ? 'var(--md-primary)' : '#f28b82',
+                    }}
+                  >
+                    {policyStatus.accepted
+                      ? `${t.policyApplied}: ${policyStatus.appliedBitrateKbps || policyStatus.targetBitrateKbps} kb/s (${policyStatus.referenceBitrateKbps} ref) · ${policyStatus.appliedFps || policyStatus.maxFps} FPS`
+                      : policyStatus.reason || 'Rejected'}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1033,16 +1262,41 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </div>
           <div className="hud-row">
             <span>FPS</span>
-            <span>{metrics.fps}</span>
+            <span>
+              {metrics.encoderFps !== undefined
+                ? `${metrics.fps} / ${metrics.encoderFps} enc`
+                : metrics.fps}
+            </span>
           </div>
           <div className="hud-row">
             <span>Bitrate</span>
             <span>{metrics.bitrateKbps} kb/s</span>
           </div>
+          {metrics.targetBitrateKbps !== undefined && metrics.targetBitrateKbps > 0 && (
+            <div className="hud-row">
+              <span>Budget</span>
+              <span>
+                {metrics.targetBitrateKbps}
+                {metrics.referenceBitrateKbps ? ` / ${metrics.referenceBitrateKbps}` : ''} kb/s
+              </span>
+            </div>
+          )}
           <div className="hud-row">
             <span>RTT</span>
             <span>{metrics.rttMs > 0 ? `${metrics.rttMs} ms` : '-'}</span>
           </div>
+          {typeof metrics.decodeQueueSize === 'number' && metrics.decodeQueueSize > 0 && (
+            <div className="hud-row">
+              <span>Queue</span>
+              <span>{metrics.decodeQueueSize}</span>
+            </div>
+          )}
+          {typeof metrics.lossPercent === 'number' && metrics.lossPercent > 0 && (
+            <div className="hud-row">
+              <span>Loss</span>
+              <span>{metrics.lossPercent}%</span>
+            </div>
+          )}
           {metrics.relayHost && route === 'wss-relay' && (
             <div className="hud-row">
               <span>Relay</span>
@@ -1080,11 +1334,28 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         }}
       />
 
+      {touchNotice && (
+        <div
+          className="remote-hud"
+          style={{
+            top: 68,
+            left: '50%',
+            right: 'auto',
+            transform: 'translateX(-50%)',
+            padding: '8px 14px',
+            fontSize: 12.5,
+          }}
+        >
+          {touchNotice}
+        </div>
+      )}
+
       <canvas
         ref={canvasRef}
         className="remote-canvas"
         style={{
           ...canvasStyle,
+          cursor: pointerLocked ? 'none' : remoteCursor,
           touchAction: 'none',
           transform:
             canvasZoom > 1.01
@@ -1119,16 +1390,31 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <p style={{ margin: 0, fontSize: 13.5, color: 'var(--md-text-2)' }}>
               {errorText || remoteClosedReason || statusText}
             </p>
-            <button
-              type="button"
-              className="btn-tonal"
-              onClick={() => {
-                sessionRef.current?.close('', false);
-                onExit();
-              }}
-            >
-              {t.backToList}
-            </button>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
+              {(errorText || remoteClosedReason) && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    rwcLog.info('session', 'User triggered manual reconnect');
+                    setSessionAttempt((n) => n + 1);
+                  }}
+                >
+                  <RotateCcw size={14} />
+                  <span>{t.reconnect}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-tonal"
+                onClick={() => {
+                  sessionRef.current?.close('', false);
+                  onExit();
+                }}
+              >
+                {t.backToList}
+              </button>
+            </div>
           </div>
         </div>
       )}

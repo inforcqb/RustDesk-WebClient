@@ -154,6 +154,11 @@ const zhCN = {
   themeDark: '深色模式',
   themeLight: '浅色模式',
   themeLabel: '外观主题',
+  pointerLock: '相对鼠标锁定 (FPS)',
+  pointerLockActive: '按 Esc 退出相对鼠标锁定',
+  viewOnly: '仅查看',
+  nativeTouchUnsupported: '被控端不支持原生多点触控，已回退触控鼠标',
+  policyApplied: '策略已应用',
 };
 
 type Dict = typeof zhCN;
@@ -261,6 +266,11 @@ const zhTW: Dict = {
   themeDark: '深色模式',
   themeLight: '淺色模式',
   themeLabel: '外觀主題',
+  pointerLock: '相對滑鼠鎖定 (FPS)',
+  pointerLockActive: '按 Esc 結束相對滑鼠鎖定',
+  viewOnly: '僅檢視',
+  nativeTouchUnsupported: '被控端不支援原生多點觸控，已退回觸控滑鼠',
+  policyApplied: '策略已套用',
 };
 
 const enUS: Dict = {
@@ -365,6 +375,11 @@ const enUS: Dict = {
   themeDark: 'Dark',
   themeLight: 'Light',
   themeLabel: 'Appearance',
+  pointerLock: 'Pointer Lock (Relative Mouse)',
+  pointerLockActive: 'Press Esc to release pointer lock',
+  viewOnly: 'View Only',
+  nativeTouchUnsupported: 'Remote host does not support native multi-touch; fell back to touch mouse',
+  policyApplied: 'Policy Applied',
 };
 
 const jaJP: Dict = {
@@ -470,6 +485,11 @@ const jaJP: Dict = {
   themeDark: 'ダーク',
   themeLight: 'ライト',
   themeLabel: '外観テーマ',
+  pointerLock: 'ポインターロック (相対マウス)',
+  pointerLockActive: 'Esc キーでロック解除',
+  viewOnly: '閲覧のみ',
+  nativeTouchUnsupported: '接続先はネイティブマルチタッチ非対応のためタッチマウスに切替えました',
+  policyApplied: '適用しました',
 };
 
 const koKR: Dict = {
@@ -575,6 +595,11 @@ const koKR: Dict = {
   themeDark: '다크',
   themeLight: '라이트',
   themeLabel: '테마',
+  pointerLock: '포인터 잠금 (상대 마우스)',
+  pointerLockActive: 'Esc를 눌러 포인터 잠금 해제',
+  viewOnly: '보기 전용',
+  nativeTouchUnsupported: '원격 기기가 네이티브 멀티터치를 지원하지 않아 터치 마우스로 전환했습니다',
+  policyApplied: '적용됨',
 };
 
 const DICTS: Record<SupportedLocale, Dict> = {

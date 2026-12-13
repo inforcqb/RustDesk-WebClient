@@ -4,11 +4,19 @@ import type {
   CodecPreference,
   ConnectTarget,
   QualityPreset,
+  QualitySelection,
   RemoteClipboardPayload,
   ServerConfig,
   SessionMetrics,
 } from '@/types';
 import { buildWsUrl } from '@/services/config';
+import { rwcLog } from '@/services/logger';
+import {
+  type CustomVideoPolicyPrefs,
+  MAX_CUSTOM_BITRATE_KBPS,
+  MIN_CUSTOM_BITRATE_KBPS,
+  computeDefaultReferenceBitrate,
+} from '@/services/preferences';
 import {
   decodeIdPk,
   decodeMessage,
@@ -46,6 +54,30 @@ export interface AuthPromptState {
   error?: string;
 }
 
+export interface PolicyReplyInfo {
+  accepted: boolean;
+  reason: string;
+  targetBitrateKbps: number;
+  referenceBitrateKbps: number;
+  appliedBitrateKbps: number;
+  minFps: number;
+  maxFps: number;
+  appliedFps: number;
+}
+
+export interface PenInputPayload {
+  display: number;
+  phase: 1 | 2 | 3 | 4 | 5;
+  x: number;
+  y: number;
+  pressure?: number;
+  tiltX?: number;
+  tiltY?: number;
+  rotation?: number;
+  buttons?: number;
+  inRange: boolean;
+}
+
 export interface SessionCallbacks {
   onStatus: (status: string, route: ActiveRouteKind) => void;
   onPeerInfo: (info: {
@@ -53,6 +85,9 @@ export interface SessionCallbacks {
     username: string;
     displays: DisplaySummary[];
     currentDisplay: number;
+    supportsMultiTouch: boolean;
+    supportsPen: boolean;
+    maxTouchContacts: number;
   }) => void;
   onAuthState: (state: AuthPromptState | null) => void;
   onFrameSize: (width: number, height: number) => void;
@@ -60,15 +95,62 @@ export interface SessionCallbacks {
   onClipboard: (payload: RemoteClipboardPayload) => void;
   onError: (message: string) => void;
   onClosed: (reason: string, remoteInitiated: boolean) => void;
+  onDisplaysChanged?: (displays: DisplaySummary[], currentDisplay: number) => void;
+  onPermissionChanged?: (permission: 'keyboard' | 'clipboard' | 'audio', enabled: boolean) => void;
+  onPolicyReply?: (reply: PolicyReplyInfo) => void;
+  onCursorChange?: (cssCursor: string) => void;
+}
+
+export interface InitialVideoOptions {
+  quality: QualitySelection;
+  customPolicy: CustomVideoPolicyPrefs;
 }
 
 const WEBRTC_RACE_TIMEOUT_MS = 4500;
+const QUALITY_PRESET_ENUM: Record<QualityPreset, number> = {
+  low: 2, // ImageQuality.Low
+  balanced: 3, // ImageQuality.Balanced
+  best: 4, // ImageQuality.Best
+};
 
 function generateUuid(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     return crypto.randomUUID();
   }
   return `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+}
+
+function keyPayloadId(p: RustDeskKeyPayload): string {
+  if (p.control_key !== undefined) return `ck:${p.control_key}`;
+  if (p.chr !== undefined) return `ch:${p.chr}`;
+  if (p.unicode !== undefined) return `uc:${p.unicode}`;
+  return 'unknown';
+}
+
+function cursorRgbaToCss(
+  width: number,
+  height: number,
+  hotx: number,
+  hoty: number,
+  colors: Uint8Array,
+): string | null {
+  if (width <= 0 || height <= 0 || width > 128 || height > 128) return null;
+  if (colors.length < width * height * 4) return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const imgData = new ImageData(new Uint8ClampedArray(colors.subarray(0, width * height * 4)), width, height);
+    ctx.putImageData(imgData, 0, 0);
+    const dataUrl = canvas.toDataURL('image/png');
+    const hx = Math.max(0, Math.min(width - 1, Math.round(hotx)));
+    const hy = Math.max(0, Math.min(height - 1, Math.round(hoty)));
+    return `url(${dataUrl}) ${hx} ${hy}, auto`;
+  } catch {
+    return null;
+  }
 }
 
 export class RustDeskWebSession {
@@ -90,13 +172,34 @@ export class RustDeskWebSession {
   private relayHost = '';
   private fallbackTimer: number | null = null;
   private metricsTimer: number | null = null;
+  private metricsTickCount = 0;
   private bytesInWindow = 0;
   private lastRttMs = 0;
+  private authenticated = false;
   private pendingHash: { salt: string; challenge: string } | null = null;
   private peerHostname = '';
   private displays: DisplaySummary[] = [];
+  private currentDisplay = 0;
   private closed = false;
   private localClosing = false;
+
+  // Input state tracking so disconnect / blur / mode-switch always cleanly releases host state
+  private heldMouseButtons = new Set<number>();
+  private heldKeys = new Map<string, RustDeskKeyPayload>();
+  private touchActiveDisplay: number | null = null;
+  private penActiveDisplay: number | null = null;
+  private lastMouseX = 0;
+  private lastMouseY = 0;
+
+  // Remote cursor cache & latest host StreamTelemetry
+  private cursorCache = new Map<string, string>();
+  private hostTelemetry: {
+    encoderFps?: number;
+    targetBitrateKbps?: number;
+    referenceBitrateKbps?: number;
+    hostCodec?: string;
+    lossPercent?: number;
+  } = {};
 
   constructor(
     private readonly target: ConnectTarget,
@@ -105,6 +208,7 @@ export class RustDeskWebSession {
     private readonly clientDisplayName: string,
     canvas: HTMLCanvasElement,
     private readonly callbacks: SessionCallbacks,
+    private readonly initialVideoOptions?: InitialVideoOptions,
   ) {
     this.renderer = new WebCodecsRenderer(
       canvas,
@@ -127,22 +231,26 @@ export class RustDeskWebSession {
   }
 
   async start(): Promise<void> {
+    rwcLog.info('session', `Starting session to ${this.target.id}`, {
+      transport: this.target.transport,
+      idServer: this.serverConfig.idServer,
+      initialQuality: this.initialVideoOptions?.quality ?? 'balanced',
+    });
+
     if (!WebCodecsRenderer.isSupported()) {
-      if (typeof window !== 'undefined' && !window.isSecureContext) {
-        this.callbacks.onError(
-          '当前页面处于非安全上下文（明文 HTTP），浏览器已禁用 WebCodecs；请通过 HTTPS 或 http://localhost 访问，或在浏览器 flags 中将该地址加入安全源。',
-        );
-      } else {
-        this.callbacks.onError(
-          '当前浏览器不支持 WebCodecs 硬件解码，请升级至最新版 Chrome / Edge / Safari。',
-        );
-      }
+      const msg =
+        typeof window !== 'undefined' && !window.isSecureContext
+          ? '当前页面处于非安全上下文（明文 HTTP），浏览器已禁用 WebCodecs；请通过 HTTPS 或 http://localhost 访问，或在浏览器 flags 中将该地址加入安全源。'
+          : '当前浏览器不支持 WebCodecs 硬件解码，请升级至最新版 Chrome / Edge / Safari。';
+      rwcLog.error('session', msg);
+      this.callbacks.onError(msg);
       return;
     }
 
     this.supportedCodecs = await probeSupportedVideoCodecs();
 
     const sigUrl = buildWsUrl(this.serverConfig.idServer, 'id', this.serverConfig);
+    rwcLog.info('signal', `Connecting signaling WebSocket: ${sigUrl}`);
     this.callbacks.onStatus(`正在连接信令服务器 ${sigUrl}...`, 'connecting');
 
     const ws = new WebSocket(sigUrl);
@@ -151,6 +259,7 @@ export class RustDeskWebSession {
 
     ws.onopen = async () => {
       if (this.closed) return;
+      rwcLog.info('signal', 'Signaling WebSocket opened');
       try {
         await this.sendPunchHoleRequest();
       } catch (err: any) {
@@ -174,7 +283,8 @@ export class RustDeskWebSession {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      rwcLog.info('signal', `Signaling WebSocket closed (code=${ev.code}, transport=${this.activeTransport})`);
       if (!this.closed && this.activeTransport === 'none') {
         this.fail('信令连接已关闭');
       }
@@ -188,12 +298,54 @@ export class RustDeskWebSession {
   private buildSupportedDecoding(prefer: CodecPreference = 'auto'): Record<string, any> {
     const c = this.supportedCodecs;
     const enableAll = prefer === 'auto';
+    const preferEnumMap: Record<CodecPreference, number> = {
+      auto: 0,
+      vp9: 1,
+      h264: 2,
+      h265: 3,
+      av1: 5,
+    };
     return {
       ability_vp9: c.vp9 && (enableAll || prefer === 'vp9') ? 1 : 0,
       ability_h264: c.h264 && (enableAll || prefer === 'h264') ? 1 : 0,
       ability_h265: c.h265 && (enableAll || prefer === 'h265') ? 1 : 0,
       ability_av1: c.av1 && (enableAll || prefer === 'av1') ? 1 : 0,
-      prefer_h264: prefer === 'h264',
+      prefer: preferEnumMap[prefer],
+    };
+  }
+
+  private buildCustomPolicyOption(policy: {
+    targetBitrateKbps: number;
+    referenceBitrateKbps: number;
+    minFps: number;
+    maxFps: number;
+  }): { option: Record<string, any>; normalized: { target: number; ref: number; minFps: number; maxFps: number; requestId: string } } {
+    const target = Math.max(
+      MIN_CUSTOM_BITRATE_KBPS,
+      Math.min(MAX_CUSTOM_BITRATE_KBPS, Math.round(policy.targetBitrateKbps)),
+    );
+    const ref = Math.max(
+      MIN_CUSTOM_BITRATE_KBPS,
+      Math.min(target, Math.round(policy.referenceBitrateKbps)),
+    );
+    const minFps = Math.max(5, Math.min(240, Math.round(policy.minFps)));
+    const maxFps = Math.max(minFps, Math.min(240, Math.round(policy.maxFps)));
+    const requestId = generateUuid();
+    return {
+      normalized: { target, ref, minFps, maxFps, requestId },
+      option: {
+        image_quality: 0, // ImageQuality.NotSet — structured video_policy takes precedence
+        custom_fps: maxFps,
+        video_policy: {
+          target_bitrate_kbps: target,
+          reference_bitrate_kbps: ref,
+          min_fps: minFps,
+          max_fps: maxFps,
+          rate_control: 1, // VideoPolicy.RateControl.CONSTRAINED_VBR
+          adaptive: true,
+        },
+        custom_video_policy_request: `rustdesk-video-policy-v1|${requestId}|${target}|${ref}|${minFps}|${maxFps}`,
+      },
     };
   }
 
@@ -209,6 +361,7 @@ export class RustDeskWebSession {
           this.clearFallbackTimer();
           this.activeTransport = 'webrtc';
           this.routeKind = route;
+          rwcLog.info('transport', `Active transport selected: ${route}`);
           this.callbacks.onStatus(
             route === 'webrtc-p2p'
               ? 'WebRTC P2P 直连已建立，正在握手...'
@@ -256,6 +409,7 @@ export class RustDeskWebSession {
       },
     });
     this.sigWs?.send(req);
+    rwcLog.info('signal', `Sent PunchHoleRequest (peer=${this.target.id}, webrtc=${tryWebRtc})`);
     this.callbacks.onStatus(
       tryWebRtc ? '已发送连接请求（WebRTC P2P 优先）...' : '已发送连接请求（WSS 中继）...',
       'connecting',
@@ -265,6 +419,12 @@ export class RustDeskWebSession {
   private async handleSignalingMessage(msg: Record<string, any>): Promise<void> {
     if (msg.punch_hole_response) {
       const phr = msg.punch_hole_response;
+      rwcLog.info('signal', 'Received PunchHoleResponse', {
+        failure: phr.failure,
+        other_failure: phr.other_failure || undefined,
+        relay_server: phr.relay_server || undefined,
+        hasWebRtcAnswer: Boolean(phr.webrtc_sdp_answer),
+      });
       if (phr.other_failure) {
         this.fail(String(phr.other_failure));
         return;
@@ -311,6 +471,12 @@ export class RustDeskWebSession {
 
     if (msg.relay_response) {
       const rr = msg.relay_response;
+      rwcLog.info('signal', 'Received RelayResponse', {
+        refuse_reason: rr.refuse_reason || undefined,
+        relay_server: rr.relay_server || undefined,
+        hasUuid: Boolean(rr.uuid),
+        hasWebRtcAnswer: Boolean(rr.webrtc_sdp_answer),
+      });
       if (rr.refuse_reason) {
         this.fail(`对端拒绝中继连接：${rr.refuse_reason}`);
         return;
@@ -349,6 +515,7 @@ export class RustDeskWebSession {
     this.clearFallbackTimer();
     this.fallbackTimer = window.setTimeout(() => {
       if (this.closed || this.activeTransport !== 'none') return;
+      rwcLog.warn('transport', `WebRTC race timed out after ${WEBRTC_RACE_TIMEOUT_MS}ms; falling back to WSS relay`);
       this.callbacks.onStatus('WebRTC 直连超时，自动切换至 WSS 多节点中继...', 'connecting');
       this.requestWssRelay();
     }, WEBRTC_RACE_TIMEOUT_MS);
@@ -378,6 +545,7 @@ export class RustDeskWebSession {
       },
     });
     this.sigWs.send(req);
+    rwcLog.info('transport', `Requested WSS relay (host=${relayServer})`);
     this.connectWssRelay(uuid, relayServer);
   }
 
@@ -385,6 +553,7 @@ export class RustDeskWebSession {
     if (this.closed || this.relayWs) return;
     this.relayHost = relayHost;
     const relayUrl = buildWsUrl(relayHost, 'relay', this.serverConfig);
+    rwcLog.info('transport', `Connecting WSS relay: ${relayUrl}`);
     this.callbacks.onStatus(`正在连接中继节点 ${relayUrl}...`, 'connecting');
 
     const ws = new WebSocket(relayUrl);
@@ -409,6 +578,7 @@ export class RustDeskWebSession {
         },
       });
       ws.send(pairReq);
+      rwcLog.info('transport', 'WSS relay paired; waiting for SignedId handshake');
       this.callbacks.onStatus('WSS 中继已配对，正在进行端到端加密握手...', 'wss-relay');
     };
 
@@ -424,7 +594,8 @@ export class RustDeskWebSession {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      rwcLog.info('transport', `WSS relay closed (code=${ev.code})`);
       if (!this.closed && this.activeTransport === 'ws') {
         this.close('WSS 中继连接已断开', !this.localClosing);
       }
@@ -447,6 +618,18 @@ export class RustDeskWebSession {
     }
   }
 
+  private parseDisplays(rawDisplays: any): DisplaySummary[] {
+    if (!Array.isArray(rawDisplays)) return [];
+    return rawDisplays.map((d: any, idx: number) => ({
+      index: idx,
+      name: String(d.name || `Display ${idx + 1}`),
+      x: Number(d.x || 0),
+      y: Number(d.y || 0),
+      width: Number(d.width || 0),
+      height: Number(d.height || 0),
+    }));
+  }
+
   private async handleMediaBytes(raw: Uint8Array): Promise<void> {
     if (raw.length === 0) return;
     this.bytesInWindow += raw.length;
@@ -464,7 +647,8 @@ export class RustDeskWebSession {
     let msg: Record<string, any>;
     try {
       msg = decodeMessage(plain);
-    } catch {
+    } catch (err) {
+      rwcLog.warn('codec', 'Failed to decode Message protobuf', err);
       return;
     }
 
@@ -474,6 +658,7 @@ export class RustDeskWebSession {
     }
 
     if (msg.hash) {
+      rwcLog.info('auth', 'Received Hash challenge from peer');
       this.pendingHash = {
         salt: String(msg.hash.salt || ''),
         challenge: String(msg.hash.challenge || ''),
@@ -481,8 +666,6 @@ export class RustDeskWebSession {
       if (this.target.password) {
         await this.submitPassword(this.target.password);
       } else {
-        // Send an empty-password LoginRequest immediately so the controlled peer launches its
-        // Connection Manager (CM) popup for manual acceptance (matching desktop RustDesk).
         this.sendLoginRequest(new Uint8Array(0));
         this.callbacks.onAuthState({ mode: 'both' });
       }
@@ -494,8 +677,8 @@ export class RustDeskWebSession {
       if (lr.error) {
         const errStr = String(lr.error);
         const lower = errStr.toLowerCase();
+        rwcLog.warn('auth', `LoginResponse error: ${errStr}`);
         if (lower.includes('no password access')) {
-          // Click-only approval mode: disable password input and stay connected waiting for PeerInfo.
           this.callbacks.onAuthState({ mode: 'click-only' });
           return;
         }
@@ -508,31 +691,64 @@ export class RustDeskWebSession {
       }
       if (lr.peer_info) {
         const pi = lr.peer_info;
+        this.authenticated = true;
         this.peerHostname = String(pi.hostname || this.target.id);
-        const displays: DisplaySummary[] = Array.isArray(pi.displays)
-          ? pi.displays.map((d: any, idx: number) => ({
-              index: idx,
-              name: String(d.name || `Display ${idx + 1}`),
-              x: Number(d.x || 0),
-              y: Number(d.y || 0),
-              width: Number(d.width || 0),
-              height: Number(d.height || 0),
-            }))
-          : [];
+        const displays = this.parseDisplays(pi.displays);
         const currentIdx = Number(pi.current_display || 0);
         this.displays = displays;
+        this.currentDisplay = currentIdx;
         const activeDisp = displays[currentIdx] || displays[0];
         if (activeDisp && activeDisp.width > 0 && activeDisp.height > 0) {
           this.renderer.setExpectedSize(activeDisp.width, activeDisp.height);
         }
+        const caps = pi.features?.stream_capabilities;
+        const supportsMultiTouch = Boolean(caps?.multi_touch);
+        const supportsPen = Boolean(caps?.pen);
+        const maxTouchContacts = Number(caps?.max_touch_contacts || (supportsMultiTouch ? 10 : 0));
+
+        rwcLog.info('session', `Authenticated with ${this.peerHostname} (${pi.platform || 'unknown'} v${pi.version || '?'})`, {
+          route: this.routeKind,
+          displays: displays.map((d) => `${d.width}x${d.height}`),
+          currentDisplay: currentIdx,
+          supportsMultiTouch,
+          supportsPen,
+          maxTouchContacts,
+        });
+
         this.callbacks.onAuthState(null);
         this.callbacks.onPeerInfo({
           hostname: this.peerHostname,
           username: String(pi.username || ''),
           displays,
           currentDisplay: currentIdx,
+          supportsMultiTouch,
+          supportsPen,
+          maxTouchContacts,
         });
         this.callbacks.onStatus('已连接', this.routeKind);
+      }
+      return;
+    }
+
+    if (msg.peer_info) {
+      const pi = msg.peer_info;
+      const displays = this.parseDisplays(pi.displays);
+      if (displays.length > 0) {
+        this.displays = displays;
+        const nextIdx =
+          typeof pi.current_display === 'number' && pi.current_display >= 0 && pi.current_display < displays.length
+            ? pi.current_display
+            : Math.min(this.currentDisplay, displays.length - 1);
+        this.currentDisplay = nextIdx;
+        const activeDisp = displays[nextIdx] || displays[0];
+        if (activeDisp && activeDisp.width > 0 && activeDisp.height > 0) {
+          this.renderer.setExpectedSize(activeDisp.width, activeDisp.height);
+        }
+        rwcLog.info('display', 'PeerInfo displays updated', {
+          currentDisplay: nextIdx,
+          displays: displays.map((d) => `${d.width}x${d.height}`),
+        });
+        this.callbacks.onDisplaysChanged?.(displays, nextIdx);
       }
       return;
     }
@@ -547,6 +763,37 @@ export class RustDeskWebSession {
       return;
     }
 
+    if (msg.cursor_data) {
+      const cd = msg.cursor_data;
+      const id = String(cd.id ?? '');
+      if (id && cd.colors instanceof Uint8Array) {
+        const css = cursorRgbaToCss(
+          Number(cd.width || 0),
+          Number(cd.height || 0),
+          Number(cd.hotx || 0),
+          Number(cd.hoty || 0),
+          cd.colors,
+        );
+        if (css) {
+          if (this.cursorCache.size > 64) {
+            const firstKey = this.cursorCache.keys().next().value;
+            if (firstKey !== undefined) this.cursorCache.delete(firstKey);
+          }
+          this.cursorCache.set(id, css);
+          this.callbacks.onCursorChange?.(css);
+        }
+      }
+      return;
+    }
+
+    if (msg.cursor_id !== undefined && msg.cursor_id !== null && String(msg.cursor_id) !== '') {
+      const css = this.cursorCache.get(String(msg.cursor_id));
+      if (css) {
+        this.callbacks.onCursorChange?.(css);
+      }
+      return;
+    }
+
     if (msg.multi_clipboards && Array.isArray(msg.multi_clipboards.clipboards)) {
       void this.handleIncomingClipboards(msg.multi_clipboards.clipboards);
       return;
@@ -557,17 +804,91 @@ export class RustDeskWebSession {
       return;
     }
 
-    if (msg.misc?.close_reason) {
-      this.close(String(msg.misc.close_reason), true);
-      return;
+    if (msg.misc) {
+      const misc = msg.misc;
+      if (misc.close_reason) {
+        rwcLog.warn('session', `Remote requested close: ${misc.close_reason}`);
+        this.close(String(misc.close_reason), true);
+        return;
+      }
+      if (misc.switch_display) {
+        const sd = misc.switch_display;
+        const idx = Number(sd.display ?? this.currentDisplay);
+        if (idx >= 0 && idx < this.displays.length) {
+          if (Number(sd.width) > 0 && Number(sd.height) > 0) {
+            this.displays[idx] = {
+              ...this.displays[idx],
+              x: Number(sd.x ?? this.displays[idx].x),
+              y: Number(sd.y ?? this.displays[idx].y),
+              width: Number(sd.width),
+              height: Number(sd.height),
+            };
+            this.renderer.setExpectedSize(Number(sd.width), Number(sd.height));
+          }
+          this.currentDisplay = idx;
+          rwcLog.info('display', `SwitchDisplay confirmed (#${idx} ${sd.width}x${sd.height})`);
+          this.callbacks.onDisplaysChanged?.([...this.displays], idx);
+        }
+        return;
+      }
+      if (misc.permission_info) {
+        const pi = misc.permission_info;
+        const permNum = Number(pi.permission ?? -1);
+        const enabled = Boolean(pi.enabled);
+        const permMap: Record<number, 'keyboard' | 'clipboard' | 'audio'> = {
+          0: 'keyboard',
+          2: 'clipboard',
+          3: 'audio',
+        };
+        const name = permMap[permNum];
+        if (name) {
+          rwcLog.info('permission', `Host updated permission ${name}=${enabled}`);
+          if (name === 'keyboard' && !enabled) {
+            this.releaseAllInputs();
+          }
+          this.callbacks.onPermissionChanged?.(name, enabled);
+        }
+        return;
+      }
+      if (misc.option?.custom_video_policy_reply) {
+        const rep = misc.option.custom_video_policy_reply;
+        const info: PolicyReplyInfo = {
+          accepted: Boolean(rep.accepted),
+          reason: String(rep.reason || ''),
+          targetBitrateKbps: Number(rep.target_bitrate_kbps || 0),
+          referenceBitrateKbps: Number(rep.reference_bitrate_kbps || 0),
+          appliedBitrateKbps: Number(rep.applied_bitrate_kbps || 0),
+          minFps: Number(rep.min_fps || 0),
+          maxFps: Number(rep.max_fps || 0),
+          appliedFps: Number(rep.applied_fps || 0),
+        };
+        rwcLog.info('policy', `Host VideoBudgetUpdate (accepted=${info.accepted})`, info);
+        this.callbacks.onPolicyReply?.(info);
+        return;
+      }
+      if (misc.stream_telemetry) {
+        const st = misc.stream_telemetry;
+        this.hostTelemetry = {
+          encoderFps: st.encoder_fps_x100 ? Math.round(Number(st.encoder_fps_x100) / 100) : undefined,
+          targetBitrateKbps: Number(st.target_bitrate_kbps || 0) || undefined,
+          referenceBitrateKbps: Number(st.reference_bitrate_kbps || 0) || undefined,
+          hostCodec: st.codec ? String(st.codec) : undefined,
+          lossPercent:
+            typeof st.raw_loss_ppm === 'number' && st.raw_loss_ppm > 0
+              ? Number((st.raw_loss_ppm / 10000).toFixed(2))
+              : 0,
+        };
+        return;
+      }
     }
 
     if (msg.test_delay) {
       const td = msg.test_delay;
       if (td.from_client) {
         const now = Date.now();
-        if (typeof td.time === 'number' && td.time > 0 && now >= td.time) {
-          this.lastRttMs = now - td.time;
+        const sent = Number(td.time || 0);
+        if (sent > 0 && now >= sent) {
+          this.lastRttMs = now - sent;
         }
       } else {
         this.sendMediaMessage({
@@ -583,6 +904,7 @@ export class RustDeskWebSession {
   private async handleSignedId(signedBytes: Uint8Array): Promise<void> {
     const opened = await openSignedBytes(signedBytes, this.serverConfig.key);
     const idPk = decodeIdPk(opened);
+    rwcLog.info('crypto', `Verified SignedId (${idPk.id || this.target.id}, transport=${this.activeTransport})`);
     if (this.activeTransport === 'ws' && idPk.pk.length > 0) {
       const { asymmetricValue, symmetricValue, encryptor } = await createSessionKeyHandshake(
         idPk.pk,
@@ -606,6 +928,27 @@ export class RustDeskWebSession {
   }
 
   private sendLoginRequest(passwordBytes: Uint8Array): void {
+    const option: Record<string, any> = {
+      supported_decoding: this.buildSupportedDecoding('auto'),
+    };
+    const initOpts = this.initialVideoOptions;
+    if (initOpts?.quality === 'custom') {
+      const cp = initOpts.customPolicy;
+      const refKbps = cp.followTargetBitrate
+        ? computeDefaultReferenceBitrate(cp.targetBitrateKbps)
+        : cp.referenceBitrateKbps;
+      const { option: policyOpt, normalized } = this.buildCustomPolicyOption({
+        targetBitrateKbps: cp.targetBitrateKbps,
+        referenceBitrateKbps: refKbps,
+        minFps: cp.minFps,
+        maxFps: cp.maxFps,
+      });
+      Object.assign(option, policyOpt);
+      rwcLog.info('policy', 'Including saved custom VideoPolicy in LoginRequest', normalized);
+    } else if (initOpts?.quality && initOpts.quality in QUALITY_PRESET_ENUM) {
+      option.image_quality = QUALITY_PRESET_ENUM[initOpts.quality];
+    }
+
     this.sendMediaMessage({
       login_request: {
         username: this.target.id,
@@ -613,9 +956,7 @@ export class RustDeskWebSession {
         my_id: 'webclient2',
         my_name: this.clientDisplayName,
         my_platform: 'Web',
-        option: {
-          supported_decoding: this.buildSupportedDecoding('auto'),
-        },
+        option,
         version: '1.5.5',
       },
     });
@@ -632,6 +973,7 @@ export class RustDeskWebSession {
   }
 
   setCodecPreference(prefer: CodecPreference): void {
+    rwcLog.info('codec', `Switching codec preference -> ${prefer}`);
     this.sendMediaMessage({
       misc: {
         option: {
@@ -643,15 +985,11 @@ export class RustDeskWebSession {
   }
 
   setQualityPreset(preset: QualityPreset): void {
-    const map: Record<QualityPreset, number> = {
-      best: 2,
-      balanced: 3,
-      low: 4,
-    };
+    rwcLog.info('policy', `Switching quality preset -> ${preset} (enum=${QUALITY_PRESET_ENUM[preset]})`);
     this.sendMediaMessage({
       misc: {
         option: {
-          image_quality: map[preset],
+          image_quality: QUALITY_PRESET_ENUM[preset],
         },
       },
     });
@@ -663,30 +1001,16 @@ export class RustDeskWebSession {
     minFps: number;
     maxFps: number;
   }): void {
-    const target = Math.max(200, Math.min(100000, Math.round(policy.targetBitrateKbps)));
-    const ref = Math.max(200, Math.min(target, Math.round(policy.referenceBitrateKbps)));
-    const minFps = Math.max(5, Math.min(240, Math.round(policy.minFps)));
-    const maxFps = Math.max(minFps, Math.min(240, Math.round(policy.maxFps)));
+    const { option, normalized } = this.buildCustomPolicyOption(policy);
+    rwcLog.info('policy', 'Applying custom VideoPolicy', normalized);
     this.sendMediaMessage({
       misc: {
-        option: {
-          image_quality: 1, // ImageQuality::Custom
-          custom_fps: maxFps,
-          video_policy: {
-            target_bitrate_kbps: target,
-            reference_bitrate_kbps: ref,
-            min_fps: minFps,
-            max_fps: maxFps,
-            rate_control: 0, // LOW_LATENCY_VBR
-            adaptive: true,
-          },
-        },
+        option,
       },
     });
   }
 
   private async handleIncomingClipboards(items: any[]): Promise<void> {
-    // ClipboardFormat: Text = 0, ImageRgba = 21, ImagePng = 22
     const decodeBytes = (cb: any): Uint8Array | null => {
       if (!(cb?.content instanceof Uint8Array) || cb.content.length === 0) return null;
       if (!cb.compress) return cb.content;
@@ -779,23 +1103,33 @@ export class RustDeskWebSession {
   }
 
   sendMouseMove(x: number, y: number): void {
+    this.lastMouseX = Math.round(x);
+    this.lastMouseY = Math.round(y);
     this.sendMediaMessage({
-      mouse_event: { mask: 0, x: Math.round(x), y: Math.round(y) },
+      mouse_event: { mask: 0, x: this.lastMouseX, y: this.lastMouseY },
     });
   }
 
   sendMouseMoveRelative(dx: number, dy: number): void {
-    // MouseEvent type 5 = move_relative in RustDesk
     this.sendMediaMessage({
       mouse_event: { mask: 5, x: Math.round(dx), y: Math.round(dy) },
     });
   }
 
   sendMouseButton(button: number, down: boolean, x: number, y: number): void {
-    const btnFlag = button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : 1;
+    // 0: left(1), 2: right(2), 1: middle(4), 3: back(8), 4: forward(16)
+    const btnFlag =
+      button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : button === 3 ? 8 : button === 4 ? 16 : 1;
+    this.lastMouseX = Math.round(x);
+    this.lastMouseY = Math.round(y);
+    if (down) {
+      this.heldMouseButtons.add(button);
+    } else {
+      this.heldMouseButtons.delete(button);
+    }
     const mask = (btnFlag << 3) | (down ? 1 : 2);
     this.sendMediaMessage({
-      mouse_event: { mask, x: Math.round(x), y: Math.round(y) },
+      mouse_event: { mask, x: this.lastMouseX, y: this.lastMouseY },
     });
   }
 
@@ -811,7 +1145,7 @@ export class RustDeskWebSession {
 
   /**
    * Sends a native multi-touch frame (PointerDeviceEvent.multi_touch) to the controlled host.
-   * Coordinates x, y are normalized 0.0..1.0 within the active display.
+   * Coordinates x, y are normalized 0.0..1.0 within the target display.
    * phase: 1 = DOWN, 2 = MOVE, 3 = UP, 4 = CANCEL.
    */
   sendMultiTouchFrame(
@@ -827,6 +1161,12 @@ export class RustDeskWebSession {
     }>,
     cancelAll = false,
   ): void {
+    if (cancelAll) {
+      this.touchActiveDisplay = null;
+    } else {
+      const anyStillActive = contacts.some((c) => c.phase === 1 || c.phase === 2);
+      this.touchActiveDisplay = anyStillActive ? display : null;
+    }
     this.sendMediaMessage({
       pointer_device_event: {
         multi_touch: {
@@ -848,7 +1188,37 @@ export class RustDeskWebSession {
     });
   }
 
+  sendPenEvent(evt: PenInputPayload): void {
+    if (evt.phase === 4 || (evt.phase === 3 && !evt.inRange)) {
+      this.penActiveDisplay = null;
+    } else {
+      this.penActiveDisplay = evt.display;
+    }
+    this.sendMediaMessage({
+      pointer_device_event: {
+        pen_event: {
+          display: evt.display,
+          phase: evt.phase,
+          x: Math.min(1, Math.max(0, evt.x)),
+          y: Math.min(1, Math.max(0, evt.y)),
+          pressure: evt.pressure ?? 0,
+          tilt_x: Math.round(evt.tiltX ?? 0),
+          tilt_y: Math.round(evt.tiltY ?? 0),
+          rotation: evt.rotation ?? -1,
+          buttons: evt.buttons ?? 0,
+          in_range: evt.inRange,
+        },
+      },
+    });
+  }
+
   sendKeyPayload(payload: RustDeskKeyPayload, down: boolean): void {
+    const id = keyPayloadId(payload);
+    if (down) {
+      this.heldKeys.set(id, payload);
+    } else {
+      this.heldKeys.delete(id);
+    }
     this.sendMediaMessage({
       key_event: {
         down,
@@ -856,6 +1226,54 @@ export class RustDeskWebSession {
         ...payload,
       },
     });
+  }
+
+  /**
+   * Cleanly cancels any active multi-touch contacts, stylus state, held mouse buttons,
+   * and held keys on the remote host (called on blur, visibilitychange, mode switch,
+   * display switch, permission revocation, and disconnect).
+   */
+  releaseAllInputs(forceCancelTouchDisplay?: number): void {
+    const hadInput =
+      this.touchActiveDisplay !== null ||
+      forceCancelTouchDisplay !== undefined ||
+      this.penActiveDisplay !== null ||
+      this.heldMouseButtons.size > 0 ||
+      this.heldKeys.size > 0;
+    if (!hadInput) return;
+
+    rwcLog.debug('input', 'Releasing all active remote inputs', {
+      touchDisplay: this.touchActiveDisplay ?? forceCancelTouchDisplay,
+      penDisplay: this.penActiveDisplay,
+      heldButtons: this.heldMouseButtons.size,
+      heldKeys: this.heldKeys.size,
+    });
+
+    const touchDisp = this.touchActiveDisplay ?? forceCancelTouchDisplay;
+    if (touchDisp !== undefined && touchDisp !== null) {
+      this.sendMultiTouchFrame(touchDisp, [], true);
+    }
+    if (this.penActiveDisplay !== null) {
+      this.sendPenEvent({
+        display: this.penActiveDisplay,
+        phase: 4,
+        x: 0,
+        y: 0,
+        inRange: false,
+      });
+    }
+    if (this.heldMouseButtons.size > 0) {
+      const buttons = Array.from(this.heldMouseButtons);
+      for (const btn of buttons) {
+        this.sendMouseButton(btn, false, this.lastMouseX, this.lastMouseY);
+      }
+    }
+    if (this.heldKeys.size > 0) {
+      const keys = Array.from(this.heldKeys.values());
+      for (const kp of keys) {
+        this.sendKeyPayload(kp, false);
+      }
+    }
   }
 
   sendCtrlAltDel(): void {
@@ -910,10 +1328,13 @@ export class RustDeskWebSession {
   }
 
   switchDisplay(displayIndex: number): void {
+    this.releaseAllInputs();
+    this.currentDisplay = displayIndex;
     const disp = this.displays[displayIndex];
     if (disp && disp.width > 0 && disp.height > 0) {
       this.renderer.setExpectedSize(disp.width, disp.height);
     }
+    rwcLog.info('display', `Switching to display #${displayIndex}`);
     this.sendMediaMessage({
       misc: {
         switch_display: {
@@ -933,6 +1354,7 @@ export class RustDeskWebSession {
 
   private async emitMetrics(): Promise<void> {
     if (this.closed) return;
+    this.metricsTickCount += 1;
     const fps = this.renderer.resetDecodedCount();
     const dec = this.renderer.getStats();
     const bitrateKbps = Math.round((this.bytesInWindow * 8) / 1000);
@@ -941,6 +1363,13 @@ export class RustDeskWebSession {
     if (this.activeTransport === 'webrtc' && this.webrtc) {
       const rtcRtt = await this.webrtc.getRttMs();
       if (rtcRtt !== null) this.lastRttMs = rtcRtt;
+    } else if (this.activeTransport === 'ws' && this.authenticated && this.metricsTickCount % 2 === 0) {
+      this.sendMediaMessage({
+        test_delay: {
+          time: Date.now(),
+          from_client: true,
+        },
+      });
     }
 
     this.callbacks.onMetrics({
@@ -952,20 +1381,30 @@ export class RustDeskWebSession {
       bitrateKbps,
       rttMs: this.lastRttMs,
       relayHost: this.relayHost || undefined,
+      decodeQueueSize: dec.decodeQueueSize,
+      ...this.hostTelemetry,
     });
   }
 
   private fail(message: string): void {
+    rwcLog.error('session', `Session failed: ${message}`);
     this.callbacks.onError(message);
     this.close(message, true);
   }
 
   close(reason = '会话已结束', remoteInitiated = false): void {
     if (this.closed) return;
-    this.closed = true;
     if (!remoteInitiated) {
       this.localClosing = true;
+      // Best-effort release of any active touch contacts / mouse buttons / keys before socket teardown.
+      try {
+        this.releaseAllInputs();
+      } catch {
+        // ignore send errors during teardown
+      }
     }
+    this.closed = true;
+    rwcLog.info('session', `Closing session (remoteInitiated=${remoteInitiated}): ${reason}`);
     this.clearFallbackTimer();
     if (this.metricsTimer !== null) {
       window.clearInterval(this.metricsTimer);
