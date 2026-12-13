@@ -182,6 +182,8 @@ export class RustDeskWebSession {
   private currentDisplay = 0;
   private closed = false;
   private localClosing = false;
+  // Serializes async handleMediaBytes calls so WS frames never race across awaits during SignedId handshake.
+  private mediaRxQueue: Promise<void> = Promise.resolve();
 
   // Input state tracking so disconnect / blur / mode-switch always cleanly releases host state
   private heldMouseButtons = new Set<number>();
@@ -371,7 +373,7 @@ export class RustDeskWebSession {
         },
         onMessage: (bytes) => {
           if (this.activeTransport === 'webrtc') {
-            void this.handleMediaBytes(bytes);
+            this.enqueueMediaBytes(bytes);
           }
         },
         onLocalIceCandidate: (candidateJson, sessionKey) => {
@@ -585,7 +587,7 @@ export class RustDeskWebSession {
     ws.onmessage = (evt) => {
       if (this.closed || this.activeTransport !== 'ws' || !(evt.data instanceof ArrayBuffer))
         return;
-      void this.handleMediaBytes(new Uint8Array(evt.data));
+      this.enqueueMediaBytes(new Uint8Array(evt.data));
     };
 
     ws.onerror = () => {
@@ -630,15 +632,36 @@ export class RustDeskWebSession {
     }));
   }
 
+  private enqueueMediaBytes(raw: Uint8Array): void {
+    this.mediaRxQueue = this.mediaRxQueue
+      .then(() => {
+        if (this.closed) return;
+        return this.handleMediaBytes(raw);
+      })
+      .catch((err) => {
+        rwcLog.error('session', 'Unhandled media receive error', err);
+      });
+  }
+
   private async handleMediaBytes(raw: Uint8Array): Promise<void> {
-    if (raw.length === 0) return;
+    // RustDesk `Encrypt::dec` treats len <= 1 as unencrypted empty/keepalive frames.
+    if (raw.length <= 1) return;
     this.bytesInWindow += raw.length;
 
     let plain = raw;
     if (this.activeTransport === 'ws' && this.encryptor) {
       try {
         plain = this.encryptor.decrypt(raw);
-      } catch {
+      } catch (err) {
+        const hexPrefix = Array.from(raw.subarray(0, Math.min(16, raw.length)))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join(' ');
+        rwcLog.error('crypto', 'WS secretbox decrypt failed', {
+          len: raw.length,
+          hexPrefix,
+          recvSeq: this.encryptor.getRecvSeq().toString(),
+          err: err instanceof Error ? err.message : String(err),
+        });
         this.fail('端到端加密解密失败（密钥不匹配或数据损坏）');
         return;
       }
@@ -904,7 +927,10 @@ export class RustDeskWebSession {
   private async handleSignedId(signedBytes: Uint8Array): Promise<void> {
     const opened = await openSignedBytes(signedBytes, this.serverConfig.key);
     const idPk = decodeIdPk(opened);
-    rwcLog.info('crypto', `Verified SignedId (${idPk.id || this.target.id}, transport=${this.activeTransport})`);
+    rwcLog.info('crypto', `Verified SignedId (${idPk.id || this.target.id}, transport=${this.activeTransport})`, {
+      pkLen: idPk.pk.length,
+      kxVersion: idPk.kx_version ?? 0,
+    });
     if (this.activeTransport === 'ws' && idPk.pk.length > 0) {
       const { asymmetricValue, symmetricValue, encryptor } = await createSessionKeyHandshake(
         idPk.pk,

@@ -35,7 +35,15 @@ export class SodiumEncryptor {
     return this.sodium.crypto_secretbox_easy(plaintext, nonce, this.key);
   }
 
+  getRecvSeq(): bigint {
+    return this.recvSeq;
+  }
+
   decrypt(ciphertext: Uint8Array): Uint8Array {
+    // Matches RustDesk `Encrypt::dec`: frames of length <= 1 are unencrypted keepalive/empty frames.
+    if (ciphertext.length <= 1) {
+      return ciphertext;
+    }
     this.recvSeq += 1n;
     const nonce = makeSeqNonce(this.recvSeq);
     return this.sodium.crypto_secretbox_open_easy(ciphertext, nonce, this.key);

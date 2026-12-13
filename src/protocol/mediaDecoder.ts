@@ -86,6 +86,11 @@ export class WebCodecsRenderer {
   private softwareFallbackCodecs = new Set<VideoCodecKind>();
   private decodedFrames = 0;
   private lastRefreshRequestAt = 0;
+  private waitingForKeySince = 0;
+  private droppedDeltasWhileWaiting = 0;
+  private waitingRefreshAttempts = 0;
+  private receivedFramesSinceOutput = 0;
+  private firstUnrenderedFrameAt = 0;
   private ctx: CanvasRenderingContext2D | null = null;
 
   constructor(
@@ -117,31 +122,95 @@ export class WebCodecsRenderer {
     }
   }
 
-  private requestRefreshThrottled(reason: string): void {
+  private static readonly DECODE_QUEUE_DROP_THRESHOLD = 10;
+  private static readonly WAITING_KEY_STARVE_DELTAS = 5;
+  private static readonly WAITING_KEY_STARVE_MS = 1200;
+  private static readonly SILENT_STALL_MIN_FRAMES = 15;
+  private static readonly SILENT_STALL_MS = 2200;
+
+  private requestRefreshThrottled(reason: string, minIntervalMs = 1200): void {
     const now = performance.now();
-    if (now - this.lastRefreshRequestAt < 1000) return;
+    if (now - this.lastRefreshRequestAt < minIntervalMs) return;
     this.lastRefreshRequestAt = now;
     rwcLog.warn('decoder', `Requesting keyframe refresh (${reason})`);
     this.onNeedRefresh?.();
   }
 
+  private enterWaitingForKey(reason: string): void {
+    const now = performance.now();
+    if (!this.waitingForKey) {
+      this.waitingForKey = true;
+      this.waitingForKeySince = now;
+      this.droppedDeltasWhileWaiting = 0;
+      this.waitingRefreshAttempts = 0;
+    }
+    this.requestRefreshThrottled(reason);
+  }
+
   feed(codec: VideoCodecKind, data: Uint8Array, isKey: boolean, timestampUs: number): void {
     if (!WebCodecsRenderer.isSupported() || data.length === 0) return;
+    const now = performance.now();
 
     if (this.currentCodec !== codec || !this.decoder || this.decoder.state === 'closed') {
       this.initDecoder(codec);
     }
     if (!this.decoder || this.decoder.state !== 'configured') return;
 
-    if (!isKey && this.decoder.decodeQueueSize >= 4) {
-      this.waitingForKey = true;
-      this.requestRefreshThrottled(`decodeQueueSize=${this.decoder.decodeQueueSize}`);
+    if (this.waitingForKey) {
+      if (!isKey) {
+        this.droppedDeltasWhileWaiting += 1;
+        if (this.waitingForKeySince === 0) {
+          this.waitingForKeySince = now;
+        }
+        // Only fires while host is actively sending delta frames (never on static/idle screen).
+        // Re-requests a keyframe with bounded backoff (1.5s -> 3s -> 5s) if a prior refresh was missed.
+        const backoffMs = Math.min(5000, 1500 * Math.pow(2, Math.min(2, this.waitingRefreshAttempts)));
+        if (
+          this.droppedDeltasWhileWaiting >= WebCodecsRenderer.WAITING_KEY_STARVE_DELTAS &&
+          now - this.waitingForKeySince >= WebCodecsRenderer.WAITING_KEY_STARVE_MS &&
+          now - this.lastRefreshRequestAt >= backoffMs
+        ) {
+          this.waitingRefreshAttempts += 1;
+          this.requestRefreshThrottled(
+            `waitingForKey starvation (dropped=${this.droppedDeltasWhileWaiting}, wait=${Math.round(now - this.waitingForKeySince)}ms)`,
+            backoffMs,
+          );
+        }
+        return;
+      }
+      this.waitingForKey = false;
+      this.waitingForKeySince = 0;
+      this.droppedDeltasWhileWaiting = 0;
+      this.waitingRefreshAttempts = 0;
+    }
+
+    if (!isKey && this.decoder.decodeQueueSize >= WebCodecsRenderer.DECODE_QUEUE_DROP_THRESHOLD) {
+      this.enterWaitingForKey(`decodeQueueSize=${this.decoder.decodeQueueSize}`);
+      this.droppedDeltasWhileWaiting = 1;
       return;
     }
 
-    if (this.waitingForKey) {
-      if (!isKey) return;
-      this.waitingForKey = false;
+    if (this.receivedFramesSinceOutput === 0) {
+      this.firstUnrenderedFrameAt = now;
+    }
+    this.receivedFramesSinceOutput += 1;
+
+    // Distinguish genuine silent VideoDecoder stall (active stream arriving, 0 frames emitted
+    // for >2.2s across >=15 frames) from static/idle screen (0 frames arriving) and brief jitter.
+    if (
+      this.receivedFramesSinceOutput >= WebCodecsRenderer.SILENT_STALL_MIN_FRAMES &&
+      this.firstUnrenderedFrameAt > 0 &&
+      now - this.firstUnrenderedFrameAt >= WebCodecsRenderer.SILENT_STALL_MS
+    ) {
+      const stalledMs = Math.round(now - this.firstUnrenderedFrameAt);
+      const fed = this.receivedFramesSinceOutput;
+      rwcLog.warn(
+        'decoder',
+        `Silent VideoDecoder stall on ${codec} (fed=${fed} frames over ${stalledMs}ms with 0 output); resetting decoder`,
+      );
+      this.initDecoder(codec);
+      this.requestRefreshThrottled(`silent stall (${fed} frames / ${stalledMs}ms)`, 1000);
+      return;
     }
 
     try {
@@ -153,8 +222,7 @@ export class WebCodecsRenderer {
       this.decoder.decode(chunk);
     } catch (err) {
       rwcLog.warn('decoder', `decode() threw on ${codec} (key=${isKey})`, err);
-      this.waitingForKey = true;
-      this.requestRefreshThrottled('decode throw');
+      this.enterWaitingForKey('decode throw');
     }
   }
 
@@ -162,6 +230,11 @@ export class WebCodecsRenderer {
     this.close();
     this.currentCodec = codec;
     this.waitingForKey = true;
+    this.waitingForKeySince = performance.now();
+    this.droppedDeltasWhileWaiting = 0;
+    this.waitingRefreshAttempts = 0;
+    this.receivedFramesSinceOutput = 0;
+    this.firstUnrenderedFrameAt = 0;
     const useSoftware = this.softwareFallbackCodecs.has(codec);
 
     const decoder = new VideoDecoder({
@@ -216,14 +289,17 @@ export class WebCodecsRenderer {
             this.ctx.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height);
           }
           this.decodedFrames += 1;
+          this.receivedFramesSinceOutput = 0;
+          this.firstUnrenderedFrameAt = 0;
+          this.droppedDeltasWhileWaiting = 0;
+          this.waitingRefreshAttempts = 0;
         } finally {
           frame.close();
         }
       },
       error: (err) => {
         rwcLog.error('decoder', `VideoDecoder error on ${codec}`, err);
-        this.waitingForKey = true;
-        this.requestRefreshThrottled(`decoder error on ${codec}`);
+        this.enterWaitingForKey(`decoder error on ${codec}`);
       },
     });
 
