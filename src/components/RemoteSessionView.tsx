@@ -443,6 +443,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     sessionRef.current?.unlockAudio();
+    if (!connected) return;
     canvasRef.current?.focus();
     if (!pointerLocked) {
       try {
@@ -514,6 +515,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!connected) return;
     if (e.pointerType === 'pen' && peerSupportsPen) {
       const { nx, ny } = toNormalizedCanvasCoords(e.clientX, e.clientY);
       const inContact = e.buttons !== 0 || e.pressure > 0;
@@ -609,6 +611,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     clearLongPress();
+    if (!connected) return;
     if (e.pointerType === 'pen' && peerSupportsPen) {
       const { nx, ny } = toNormalizedCanvasCoords(e.clientX, e.clientY);
       const canceled = e.type === 'pointercancel';
@@ -671,12 +674,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!connected) return;
     e.preventDefault();
     const mapped = mapBrowserKeyEvent(e);
     if (mapped) sessionRef.current?.sendKeyPayload(mapped, true);
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!connected) return;
     e.preventDefault();
     const mapped = mapBrowserKeyEvent(e);
     if (mapped) sessionRef.current?.sendKeyPayload(mapped, false);

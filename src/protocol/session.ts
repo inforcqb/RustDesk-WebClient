@@ -620,6 +620,17 @@ export class RustDeskWebSession {
     }
   }
 
+  /**
+   * Sends post-authentication session messages (mouse, keyboard, touch, pen, clipboard,
+   * codec/quality options, display switch, refresh). Strictly gated on `authenticated`
+   * so user input during the WSS relay pairing -> SignedId/PublicKey window can NEVER
+   * leak ahead of `PublicKey` and desync the peer's `identity_handshake`.
+   */
+  private sendSessionMessage(payload: Record<string, any>): void {
+    if (!this.authenticated || this.closed) return;
+    this.sendMediaMessage(payload);
+  }
+
   private parseDisplays(rawDisplays: any): DisplaySummary[] {
     if (!Array.isArray(rawDisplays)) return [];
     return rawDisplays.map((d: any, idx: number) => ({
@@ -999,8 +1010,9 @@ export class RustDeskWebSession {
   }
 
   setCodecPreference(prefer: CodecPreference): void {
+    if (!this.authenticated) return;
     rwcLog.info('codec', `Switching codec preference -> ${prefer}`);
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       misc: {
         option: {
           supported_decoding: this.buildSupportedDecoding(prefer),
@@ -1011,8 +1023,9 @@ export class RustDeskWebSession {
   }
 
   setQualityPreset(preset: QualityPreset): void {
+    if (!this.authenticated) return;
     rwcLog.info('policy', `Switching quality preset -> ${preset} (enum=${QUALITY_PRESET_ENUM[preset]})`);
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       misc: {
         option: {
           image_quality: QUALITY_PRESET_ENUM[preset],
@@ -1027,9 +1040,10 @@ export class RustDeskWebSession {
     minFps: number;
     maxFps: number;
   }): void {
+    if (!this.authenticated) return;
     const { option, normalized } = this.buildCustomPolicyOption(policy);
     rwcLog.info('policy', 'Applying custom VideoPolicy', normalized);
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       misc: {
         option,
       },
@@ -1129,20 +1143,23 @@ export class RustDeskWebSession {
   }
 
   sendMouseMove(x: number, y: number): void {
+    if (!this.authenticated) return;
     this.lastMouseX = Math.round(x);
     this.lastMouseY = Math.round(y);
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       mouse_event: { mask: 0, x: this.lastMouseX, y: this.lastMouseY },
     });
   }
 
   sendMouseMoveRelative(dx: number, dy: number): void {
-    this.sendMediaMessage({
+    if (!this.authenticated) return;
+    this.sendSessionMessage({
       mouse_event: { mask: 5, x: Math.round(dx), y: Math.round(dy) },
     });
   }
 
   sendMouseButton(button: number, down: boolean, x: number, y: number): void {
+    if (!this.authenticated) return;
     // 0: left(1), 2: right(2), 1: middle(4), 3: back(8), 4: forward(16)
     const btnFlag =
       button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : button === 3 ? 8 : button === 4 ? 16 : 1;
@@ -1154,13 +1171,14 @@ export class RustDeskWebSession {
       this.heldMouseButtons.delete(button);
     }
     const mask = (btnFlag << 3) | (down ? 1 : 2);
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       mouse_event: { mask, x: this.lastMouseX, y: this.lastMouseY },
     });
   }
 
   sendMouseWheel(deltaX: number, deltaY: number): void {
-    this.sendMediaMessage({
+    if (!this.authenticated) return;
+    this.sendSessionMessage({
       mouse_event: {
         mask: 3,
         x: Math.round(-deltaX / 40),
@@ -1187,13 +1205,14 @@ export class RustDeskWebSession {
     }>,
     cancelAll = false,
   ): void {
+    if (!this.authenticated) return;
     if (cancelAll) {
       this.touchActiveDisplay = null;
     } else {
       const anyStillActive = contacts.some((c) => c.phase === 1 || c.phase === 2);
       this.touchActiveDisplay = anyStillActive ? display : null;
     }
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       pointer_device_event: {
         multi_touch: {
           display,
@@ -1215,12 +1234,13 @@ export class RustDeskWebSession {
   }
 
   sendPenEvent(evt: PenInputPayload): void {
+    if (!this.authenticated) return;
     if (evt.phase === 4 || (evt.phase === 3 && !evt.inRange)) {
       this.penActiveDisplay = null;
     } else {
       this.penActiveDisplay = evt.display;
     }
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       pointer_device_event: {
         pen_event: {
           display: evt.display,
@@ -1239,13 +1259,14 @@ export class RustDeskWebSession {
   }
 
   sendKeyPayload(payload: RustDeskKeyPayload, down: boolean): void {
+    if (!this.authenticated) return;
     const id = keyPayloadId(payload);
     if (down) {
       this.heldKeys.set(id, payload);
     } else {
       this.heldKeys.delete(id);
     }
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       key_event: {
         down,
         press: false,
@@ -1303,7 +1324,7 @@ export class RustDeskWebSession {
   }
 
   sendCtrlAltDel(): void {
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       key_event: {
         down: true,
         press: true,
@@ -1313,6 +1334,7 @@ export class RustDeskWebSession {
   }
 
   typeUnicodeText(text: string): void {
+    if (!this.authenticated) return;
     for (const ch of text) {
       const cp = ch.codePointAt(0);
       if (cp === undefined) continue;
@@ -1330,7 +1352,7 @@ export class RustDeskWebSession {
   }
 
   sendClipboardText(text: string): void {
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       clipboard: {
         compress: false,
         format: 0,
@@ -1340,7 +1362,7 @@ export class RustDeskWebSession {
   }
 
   sendClipboardImagePng(pngBytes: Uint8Array): void {
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       multi_clipboards: {
         clipboards: [
           {
@@ -1354,6 +1376,7 @@ export class RustDeskWebSession {
   }
 
   switchDisplay(displayIndex: number): void {
+    if (!this.authenticated) return;
     this.releaseAllInputs();
     this.currentDisplay = displayIndex;
     const disp = this.displays[displayIndex];
@@ -1361,7 +1384,7 @@ export class RustDeskWebSession {
       this.renderer.setExpectedSize(disp.width, disp.height);
     }
     rwcLog.info('display', `Switching to display #${displayIndex}`);
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       misc: {
         switch_display: {
           display: displayIndex,
@@ -1371,7 +1394,7 @@ export class RustDeskWebSession {
   }
 
   requestRefresh(): void {
-    this.sendMediaMessage({
+    this.sendSessionMessage({
       misc: {
         refresh_video: true,
       },
