@@ -127,6 +127,19 @@ function keyPayloadId(p: RustDeskKeyPayload): string {
   return 'unknown';
 }
 
+function isPeerMultiDisplayCapable(version?: string): boolean {
+  if (!version) return false;
+  const parts = String(version)
+    .trim()
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .slice(0, 3)
+    .map((n) => Number.parseInt(n, 10));
+  if (parts.length < 3 || parts.some((n) => Number.isNaN(n))) return false;
+  const [maj, min, pat] = parts;
+  return maj > 1 || (maj === 1 && (min > 2 || (min === 2 && pat > 4)));
+}
+
 function cursorRgbaToCss(
   width: number,
   height: number,
@@ -178,6 +191,7 @@ export class RustDeskWebSession {
   private authenticated = false;
   private pendingHash: { salt: string; challenge: string } | null = null;
   private peerHostname = '';
+  private peerSupportsCaptureDisplays = false;
   private displays: DisplaySummary[] = [];
   private currentDisplay = 0;
   private closed = false;
@@ -727,6 +741,7 @@ export class RustDeskWebSession {
         const pi = lr.peer_info;
         this.authenticated = true;
         this.peerHostname = String(pi.hostname || this.target.id);
+        this.peerSupportsCaptureDisplays = isPeerMultiDisplayCapable(String(pi.version || ''));
         const displays = this.parseDisplays(pi.displays);
         const currentIdx = Number(pi.current_display || 0);
         this.displays = displays;
@@ -849,17 +864,33 @@ export class RustDeskWebSession {
         const sd = misc.switch_display;
         const idx = Number(sd.display ?? this.currentDisplay);
         if (idx >= 0 && idx < this.displays.length) {
-          if (Number(sd.width) > 0 && Number(sd.height) > 0) {
+          const displayChanged = idx !== this.currentDisplay;
+          const nextW = Number(sd.width || 0);
+          const nextH = Number(sd.height || 0);
+          if (nextW > 0 && nextH > 0) {
             this.displays[idx] = {
               ...this.displays[idx],
               x: Number(sd.x ?? this.displays[idx].x),
               y: Number(sd.y ?? this.displays[idx].y),
-              width: Number(sd.width),
-              height: Number(sd.height),
+              width: nextW,
+              height: nextH,
             };
-            this.renderer.setExpectedSize(Number(sd.width), Number(sd.height));
           }
           this.currentDisplay = idx;
+          if (displayChanged) {
+            this.renderer.resetForDisplaySwitch(nextW || undefined, nextH || undefined);
+            if (this.peerSupportsCaptureDisplays) {
+              this.sendSessionMessage({
+                misc: {
+                  capture_displays: {
+                    set: [idx],
+                  },
+                },
+              });
+            }
+          } else if (nextW > 0 && nextH > 0) {
+            this.renderer.setExpectedSize(nextW, nextH);
+          }
           rwcLog.info('display', `SwitchDisplay confirmed (#${idx} ${sd.width}x${sd.height})`);
           this.callbacks.onDisplaysChanged?.([...this.displays], idx);
         }
@@ -902,6 +933,12 @@ export class RustDeskWebSession {
       }
       if (misc.stream_telemetry) {
         const st = misc.stream_telemetry;
+        if (
+          this.peerSupportsCaptureDisplays &&
+          Number(st.display ?? 0) !== this.currentDisplay
+        ) {
+          return;
+        }
         this.hostTelemetry = {
           encoderFps: st.encoder_fps_x100 ? Math.round(Number(st.encoder_fps_x100) / 100) : undefined,
           targetBitrateKbps: Number(st.target_bitrate_kbps || 0) || undefined,
@@ -1125,6 +1162,15 @@ export class RustDeskWebSession {
   }
 
   private handleVideoFrame(vf: Record<string, any>): void {
+    // Hosts > 1.2.4 tag every VideoFrame with `display` (proto3 omits 0 -> undefined).
+    // Filter out in-flight frames from previously subscribed displays so they can never
+    // interleave into the active display's VideoDecoder and corrupt reference frames.
+    if (this.peerSupportsCaptureDisplays) {
+      const frameDisplay = Number(vf.display ?? 0);
+      if (frameDisplay !== this.currentDisplay) {
+        return;
+      }
+    }
     const groups: Array<[VideoCodecKind, any]> = [
       ['H264', vf.h264s],
       ['H265', vf.h265s],
@@ -1377,12 +1423,11 @@ export class RustDeskWebSession {
 
   switchDisplay(displayIndex: number): void {
     if (!this.authenticated) return;
+    if (displayIndex === this.currentDisplay) return;
     this.releaseAllInputs();
     this.currentDisplay = displayIndex;
     const disp = this.displays[displayIndex];
-    if (disp && disp.width > 0 && disp.height > 0) {
-      this.renderer.setExpectedSize(disp.width, disp.height);
-    }
+    this.renderer.resetForDisplaySwitch(disp?.width, disp?.height);
     rwcLog.info('display', `Switching to display #${displayIndex}`);
     this.sendSessionMessage({
       misc: {
@@ -1391,6 +1436,19 @@ export class RustDeskWebSession {
         },
       },
     });
+    // Hosts > 1.2.4 keep the old display subscribed on SwitchDisplay until CaptureDisplays
+    // replaces the active set; sending `capture_displays.set` immediately unsubscribes old
+    // displays so two independent video streams never interleave into one decoder.
+    if (this.peerSupportsCaptureDisplays) {
+      this.sendSessionMessage({
+        misc: {
+          capture_displays: {
+            set: [displayIndex],
+          },
+        },
+      });
+    }
+    this.requestRefresh();
   }
 
   requestRefresh(): void {

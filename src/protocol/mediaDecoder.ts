@@ -113,12 +113,32 @@ export class WebCodecsRenderer {
     if (
       changed &&
       this.decoder &&
-      (this.currentCodec === 'H264' || this.currentCodec === 'H265') &&
+      this.currentCodec &&
       (this.configuredWidth !== width || this.configuredHeight !== height)
     ) {
       const codec = this.currentCodec;
       this.initDecoder(codec);
       this.onNeedRefresh?.();
+    }
+  }
+
+  /**
+   * Unconditionally resets the active VideoDecoder on display switch (even when two monitors
+   * share the exact same resolution) so old-display DPB reference frames can never corrupt the
+   * new display's stream.
+   */
+  resetForDisplaySwitch(expectedWidth?: number, expectedHeight?: number): void {
+    if (expectedWidth && expectedWidth > 0 && expectedHeight && expectedHeight > 0) {
+      this.expectedWidth = expectedWidth;
+      this.expectedHeight = expectedHeight;
+    }
+    if (this.decoder && this.currentCodec) {
+      this.initDecoder(this.currentCodec);
+    } else {
+      this.waitingForKey = true;
+      this.waitingForKeySince = performance.now();
+      this.droppedDeltasWhileWaiting = 0;
+      this.waitingRefreshAttempts = 0;
     }
   }
 
@@ -308,17 +328,22 @@ export class WebCodecsRenderer {
       optimizeForLatency: true,
       hardwareAcceleration: useSoftware ? 'prefer-software' : 'prefer-hardware',
     };
-    if (this.expectedWidth > 0 && this.expectedHeight > 0) {
+    // Explicit codedWidth/codedHeight/displayAspect* is only needed for H.264/H.265 to prevent
+    // Chromium's Windows D3D11 decoder from cropping high-DPI desktops to 1280x720. Leaving
+    // displayAspect* unset on AV1/VP9 lets the bitstream's own sequence header control exact
+    // display dimensions without stretching across resolution or aspect-ratio changes.
+    if (
+      (codec === 'H264' || codec === 'H265') &&
+      this.expectedWidth > 0 &&
+      this.expectedHeight > 0
+    ) {
       config.codedWidth = this.expectedWidth;
       config.codedHeight = this.expectedHeight;
       config.displayAspectWidth = this.expectedWidth;
       config.displayAspectHeight = this.expectedHeight;
-      this.configuredWidth = this.expectedWidth;
-      this.configuredHeight = this.expectedHeight;
-    } else {
-      this.configuredWidth = 0;
-      this.configuredHeight = 0;
     }
+    this.configuredWidth = this.expectedWidth > 0 ? this.expectedWidth : 0;
+    this.configuredHeight = this.expectedHeight > 0 ? this.expectedHeight : 0;
 
     rwcLog.info('decoder', `Configured ${codec} decoder`, {
       codec: config.codec,
