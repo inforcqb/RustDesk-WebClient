@@ -22,7 +22,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.resolve(__dirname, '../resources/web2'),
+    outDir: process.env.WEBCLIENT_OUT_DIR ? path.resolve(process.env.WEBCLIENT_OUT_DIR) : path.resolve(__dirname, 'dist'),
     emptyOutDir: true,
     sourcemap: false,
     target: 'es2022',
