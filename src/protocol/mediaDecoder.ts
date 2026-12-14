@@ -96,9 +96,11 @@ export async function probeSupportedVideoCodecs(): Promise<SupportedVideoCodecs>
 
 export interface MediaDecoderStats {
   codec: string;
+  isSoftware: boolean;
   width: number;
   height: number;
   decodedFrames: number;
+  receivedFrames: number;
   decodeQueueSize: number;
 }
 
@@ -119,6 +121,7 @@ export class WebCodecsRenderer {
   private configuredHeight = 0;
   private softwareFallbackCodecs = new Set<VideoCodecKind>();
   private decodedFrames = 0;
+  private receivedFramesInWindow = 0;
   private lastRefreshRequestAt = 0;
   private waitingForKeySince = 0;
   private droppedDeltasWhileWaiting = 0;
@@ -176,15 +179,32 @@ export class WebCodecsRenderer {
     }
   }
 
-  private static readonly DECODE_QUEUE_DROP_THRESHOLD = 10;
+  private static readonly HW_DECODE_QUEUE_DROP_THRESHOLD = 10;
+  private static readonly SOFT_DECODE_QUEUE_DROP_THRESHOLD = 16;
+  private static readonly HW_REFRESH_COOLDOWN_MS = 1200;
+  private static readonly SOFT_REFRESH_COOLDOWN_MS = 2800;
   private static readonly WAITING_KEY_STARVE_DELTAS = 5;
-  private static readonly WAITING_KEY_STARVE_MS = 1200;
+  private static readonly HW_WAITING_KEY_STARVE_MS = 1500;
+  private static readonly SOFT_WAITING_KEY_STARVE_MS = 2500;
   private static readonly SILENT_STALL_MIN_FRAMES = 15;
   private static readonly SILENT_STALL_MS = 2200;
 
-  private requestRefreshThrottled(reason: string, minIntervalMs = 1200): void {
+  private isCurrentCodecSoftware(): boolean {
+    return (
+      this.currentCodec !== null &&
+      (this.softwareFallbackCodecs.has(this.currentCodec) ||
+        PROBED_SOFTWARE_ONLY.has(this.currentCodec))
+    );
+  }
+
+  private requestRefreshThrottled(reason: string, minIntervalMs?: number): void {
     const now = performance.now();
-    if (now - this.lastRefreshRequestAt < minIntervalMs) return;
+    const cooldown =
+      minIntervalMs ??
+      (this.isCurrentCodecSoftware()
+        ? WebCodecsRenderer.SOFT_REFRESH_COOLDOWN_MS
+        : WebCodecsRenderer.HW_REFRESH_COOLDOWN_MS);
+    if (now - this.lastRefreshRequestAt < cooldown) return;
     this.lastRefreshRequestAt = now;
     rwcLog.warn('decoder', `Requesting keyframe refresh (${reason})`);
     this.onNeedRefresh?.();
@@ -204,11 +224,23 @@ export class WebCodecsRenderer {
   feed(codec: VideoCodecKind, data: Uint8Array, isKey: boolean, timestampUs: number): void {
     if (!WebCodecsRenderer.isSupported() || data.length === 0) return;
     const now = performance.now();
+    this.receivedFramesInWindow += 1;
 
     if (this.currentCodec !== codec || !this.decoder || this.decoder.state === 'closed') {
       this.initDecoder(codec);
     }
     if (!this.decoder || this.decoder.state !== 'configured') return;
+
+    const isSoft = this.isCurrentCodecSoftware();
+    const queueThreshold = isSoft
+      ? WebCodecsRenderer.SOFT_DECODE_QUEUE_DROP_THRESHOLD
+      : WebCodecsRenderer.HW_DECODE_QUEUE_DROP_THRESHOLD;
+    const starveMs = isSoft
+      ? WebCodecsRenderer.SOFT_WAITING_KEY_STARVE_MS
+      : WebCodecsRenderer.HW_WAITING_KEY_STARVE_MS;
+    const baseRefreshMs = isSoft
+      ? WebCodecsRenderer.SOFT_REFRESH_COOLDOWN_MS
+      : WebCodecsRenderer.HW_REFRESH_COOLDOWN_MS;
 
     if (this.waitingForKey) {
       if (!isKey) {
@@ -217,11 +249,14 @@ export class WebCodecsRenderer {
           this.waitingForKeySince = now;
         }
         // Only fires while host is actively sending delta frames (never on static/idle screen).
-        // Re-requests a keyframe with bounded backoff (1.5s -> 3s -> 5s) if a prior refresh was missed.
-        const backoffMs = Math.min(5000, 1500 * Math.pow(2, Math.min(2, this.waitingRefreshAttempts)));
+        // Re-requests a keyframe with bounded backoff (up to 5s) if a prior refresh was missed.
+        const backoffMs = Math.min(
+          5000,
+          Math.max(baseRefreshMs, 1500 * Math.pow(2, Math.min(2, this.waitingRefreshAttempts))),
+        );
         if (
           this.droppedDeltasWhileWaiting >= WebCodecsRenderer.WAITING_KEY_STARVE_DELTAS &&
-          now - this.waitingForKeySince >= WebCodecsRenderer.WAITING_KEY_STARVE_MS &&
+          now - this.waitingForKeySince >= starveMs &&
           now - this.lastRefreshRequestAt >= backoffMs
         ) {
           this.waitingRefreshAttempts += 1;
@@ -238,9 +273,13 @@ export class WebCodecsRenderer {
       this.waitingRefreshAttempts = 0;
     }
 
-    if (!isKey && this.decoder.decodeQueueSize >= WebCodecsRenderer.DECODE_QUEUE_DROP_THRESHOLD) {
-      this.enterWaitingForKey(`decodeQueueSize=${this.decoder.decodeQueueSize}`);
-      this.droppedDeltasWhileWaiting = 1;
+    if (!isKey && this.decoder.decodeQueueSize >= queueThreshold) {
+      // Flush the backed-up decoder queue by re-initializing instead of leaving stale queued
+      // frames behind: otherwise the next keyframe arrives while decodeQueueSize is still high
+      // and the very next delta bounces right back into waitingForKey (1.9s stutter loop).
+      const qLen = this.decoder.decodeQueueSize;
+      this.initDecoder(codec);
+      this.requestRefreshThrottled(`decodeQueueSize=${qLen} (flushed)`, baseRefreshMs);
       return;
     }
 
@@ -415,23 +454,28 @@ export class WebCodecsRenderer {
   }
 
   getStats(): MediaDecoderStats {
-    const isSoftware =
-      this.currentCodec !== null &&
-      (this.softwareFallbackCodecs.has(this.currentCodec) ||
-        PROBED_SOFTWARE_ONLY.has(this.currentCodec));
+    const isSoftware = this.isCurrentCodecSoftware();
     return {
       codec: this.currentCodec ? (isSoftware ? `Soft ${this.currentCodec}` : this.currentCodec) : '-',
+      isSoftware,
       width: this.width,
       height: this.height,
       decodedFrames: this.decodedFrames,
+      receivedFrames: this.receivedFramesInWindow,
       decodeQueueSize: this.decoder?.decodeQueueSize ?? 0,
     };
   }
 
-  resetDecodedCount(): number {
-    const n = this.decodedFrames;
+  resetWindowCounts(): { decoded: number; received: number } {
+    const decoded = this.decodedFrames;
+    const received = this.receivedFramesInWindow;
     this.decodedFrames = 0;
-    return n;
+    this.receivedFramesInWindow = 0;
+    return { decoded, received };
+  }
+
+  resetDecodedCount(): number {
+    return this.resetWindowCounts().decoded;
   }
 
   close(): void {
