@@ -211,10 +211,17 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     el.addEventListener('touchmove', preventNativeZoom, { passive: false });
     el.addEventListener('gesturestart', preventNativeZoom, { passive: false });
     el.addEventListener('gesturechange', preventNativeZoom, { passive: false });
+    const canvasEl = canvasRef.current;
+    const handleNativeWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      sessionRef.current?.sendMouseWheel(ev.deltaX, ev.deltaY);
+    };
+    canvasEl?.addEventListener('wheel', handleNativeWheel, { passive: false });
     return () => {
       el.removeEventListener('touchmove', preventNativeZoom);
       el.removeEventListener('gesturestart', preventNativeZoom);
       el.removeEventListener('gesturechange', preventNativeZoom);
+      canvasEl?.removeEventListener('wheel', handleNativeWheel);
     };
   }, []);
 
@@ -1374,10 +1381,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        onWheel={(e) => {
-          e.preventDefault();
-          sessionRef.current?.sendMouseWheel(e.deltaX, e.deltaY);
-        }}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
       />
