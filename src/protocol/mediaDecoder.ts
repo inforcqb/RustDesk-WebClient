@@ -16,15 +16,27 @@ const CODEC_FALLBACKS: Partial<Record<VideoCodecKind, string[]>> = {
   H265: ['hev1.1.6.L153.90', 'hvc1.1.6.L120.90'],
 };
 
+export type DecoderAccelMode = 'hardware' | 'software' | 'none';
+
 export interface SupportedVideoCodecs {
   h264: boolean;
   h265: boolean;
   av1: boolean;
   vp9: boolean;
+  modes?: Record<VideoCodecKind, DecoderAccelMode>;
 }
 
+// Tracks codecs where WebCodecs only supports software decoding (e.g. headless KVM / no GPU).
+const PROBED_SOFTWARE_ONLY = new Set<VideoCodecKind>();
+
 export async function probeSupportedVideoCodecs(): Promise<SupportedVideoCodecs> {
-  const result: SupportedVideoCodecs = { h264: false, h265: false, av1: false, vp9: false };
+  const modes: Record<VideoCodecKind, DecoderAccelMode> = {
+    H264: 'none',
+    H265: 'none',
+    AV1: 'none',
+    VP9: 'none',
+  };
+  const result: SupportedVideoCodecs = { h264: false, h265: false, av1: false, vp9: false, modes };
   if (typeof window === 'undefined' || !('VideoDecoder' in window)) {
     return result;
   }
@@ -32,18 +44,40 @@ export async function probeSupportedVideoCodecs(): Promise<SupportedVideoCodecs>
     const candidates = [CODEC_CONFIGS[kind], ...(CODEC_FALLBACKS[kind] || [])];
     for (const codec of candidates) {
       try {
-        const support = await VideoDecoder.isConfigSupported({
+        const hwSupport = await VideoDecoder.isConfigSupported({
           codec,
           optimizeForLatency: true,
+          hardwareAcceleration: 'prefer-hardware',
         });
-        if (support.supported) {
+        if (hwSupport.supported) {
           CODEC_CONFIGS[kind] = codec;
+          PROBED_SOFTWARE_ONLY.delete(kind);
+          modes[kind] = 'hardware';
           return true;
         }
       } catch {
         // try next candidate
       }
     }
+    for (const codec of candidates) {
+      try {
+        const swSupport = await VideoDecoder.isConfigSupported({
+          codec,
+          optimizeForLatency: true,
+          hardwareAcceleration: 'prefer-software',
+        });
+        if (swSupport.supported) {
+          CODEC_CONFIGS[kind] = codec;
+          PROBED_SOFTWARE_ONLY.add(kind);
+          modes[kind] = 'software';
+          return true;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    PROBED_SOFTWARE_ONLY.delete(kind);
+    modes[kind] = 'none';
     return false;
   };
   const [h264, h265, av1, vp9] = await Promise.all([
@@ -255,7 +289,7 @@ export class WebCodecsRenderer {
     this.waitingRefreshAttempts = 0;
     this.receivedFramesSinceOutput = 0;
     this.firstUnrenderedFrameAt = 0;
-    const useSoftware = this.softwareFallbackCodecs.has(codec);
+    const useSoftware = this.softwareFallbackCodecs.has(codec) || PROBED_SOFTWARE_ONLY.has(codec);
 
     const decoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
@@ -318,6 +352,17 @@ export class WebCodecsRenderer {
         }
       },
       error: (err) => {
+        if (!useSoftware) {
+          rwcLog.warn('decoder', `Hardware ${codec} decoder failed, falling back to software decoding`, err);
+          this.softwareFallbackCodecs.add(codec);
+          window.setTimeout(() => {
+            if (this.currentCodec === codec) {
+              this.initDecoder(codec);
+              this.requestRefreshThrottled(`software fallback (${codec})`, 500);
+            }
+          }, 0);
+          return;
+        }
         rwcLog.error('decoder', `VideoDecoder error on ${codec}`, err);
         this.enterWaitingForKey(`decoder error on ${codec}`);
       },
@@ -345,18 +390,37 @@ export class WebCodecsRenderer {
     this.configuredWidth = this.expectedWidth > 0 ? this.expectedWidth : 0;
     this.configuredHeight = this.expectedHeight > 0 ? this.expectedHeight : 0;
 
-    rwcLog.info('decoder', `Configured ${codec} decoder`, {
+    rwcLog.info('decoder', `Configured ${useSoftware ? 'Soft ' : ''}${codec} decoder`, {
       codec: config.codec,
       hw: config.hardwareAcceleration,
       expected: this.expectedWidth > 0 ? `${this.expectedWidth}x${this.expectedHeight}` : 'auto',
     });
-    decoder.configure(config);
-    this.decoder = decoder;
+    try {
+      decoder.configure(config);
+      this.decoder = decoder;
+    } catch (err) {
+      try {
+        decoder.close();
+      } catch {
+        // ignore
+      }
+      if (!useSoftware) {
+        rwcLog.warn('decoder', `Hardware ${codec} configure() threw, retrying with software decoding`, err);
+        this.softwareFallbackCodecs.add(codec);
+        this.initDecoder(codec);
+        return;
+      }
+      rwcLog.error('decoder', `Software ${codec} configure() failed`, err);
+    }
   }
 
   getStats(): MediaDecoderStats {
+    const isSoftware =
+      this.currentCodec !== null &&
+      (this.softwareFallbackCodecs.has(this.currentCodec) ||
+        PROBED_SOFTWARE_ONLY.has(this.currentCodec));
     return {
-      codec: this.currentCodec || '-',
+      codec: this.currentCodec ? (isSoftware ? `Soft ${this.currentCodec}` : this.currentCodec) : '-',
       width: this.width,
       height: this.height,
       decodedFrames: this.decodedFrames,
