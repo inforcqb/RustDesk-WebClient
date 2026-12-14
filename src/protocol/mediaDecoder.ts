@@ -122,6 +122,9 @@ export class WebCodecsRenderer {
   private softwareFallbackCodecs = new Set<VideoCodecKind>();
   private decodedFrames = 0;
   private receivedFramesInWindow = 0;
+  private queueOverflowsInWindow = 0;
+  private droppedWhileWaitingInWindow = 0;
+  private lastCongestionNotifyAt = 0;
   private lastRefreshRequestAt = 0;
   private waitingForKeySince = 0;
   private droppedDeltasWhileWaiting = 0;
@@ -134,6 +137,7 @@ export class WebCodecsRenderer {
     private readonly canvas: HTMLCanvasElement,
     private readonly onFrameSize?: (width: number, height: number) => void,
     private readonly onNeedRefresh?: () => void,
+    private readonly onCongestion?: (queueSize: number, isSoftware: boolean) => void,
   ) {
     this.ctx = canvas.getContext('2d', { alpha: false });
   }
@@ -182,12 +186,13 @@ export class WebCodecsRenderer {
   private static readonly HW_DECODE_QUEUE_DROP_THRESHOLD = 10;
   private static readonly SOFT_DECODE_QUEUE_DROP_THRESHOLD = 16;
   private static readonly HW_REFRESH_COOLDOWN_MS = 1200;
-  private static readonly SOFT_REFRESH_COOLDOWN_MS = 2800;
+  private static readonly SOFT_REFRESH_COOLDOWN_MS = 1800;
   private static readonly WAITING_KEY_STARVE_DELTAS = 5;
   private static readonly HW_WAITING_KEY_STARVE_MS = 1500;
-  private static readonly SOFT_WAITING_KEY_STARVE_MS = 2500;
+  private static readonly SOFT_WAITING_KEY_STARVE_MS = 2000;
   private static readonly SILENT_STALL_MIN_FRAMES = 15;
   private static readonly SILENT_STALL_MS = 2200;
+  private static readonly CONGESTION_NOTIFY_COOLDOWN_MS = 800;
 
   private isCurrentCodecSoftware(): boolean {
     return (
@@ -195,6 +200,12 @@ export class WebCodecsRenderer {
       (this.softwareFallbackCodecs.has(this.currentCodec) ||
         PROBED_SOFTWARE_ONLY.has(this.currentCodec))
     );
+  }
+
+  private forceRequestRefresh(reason: string): void {
+    this.lastRefreshRequestAt = performance.now();
+    rwcLog.warn('decoder', `Requesting keyframe refresh (${reason})`);
+    this.onNeedRefresh?.();
   }
 
   private requestRefreshThrottled(reason: string, minIntervalMs?: number): void {
@@ -205,9 +216,7 @@ export class WebCodecsRenderer {
         ? WebCodecsRenderer.SOFT_REFRESH_COOLDOWN_MS
         : WebCodecsRenderer.HW_REFRESH_COOLDOWN_MS);
     if (now - this.lastRefreshRequestAt < cooldown) return;
-    this.lastRefreshRequestAt = now;
-    rwcLog.warn('decoder', `Requesting keyframe refresh (${reason})`);
-    this.onNeedRefresh?.();
+    this.forceRequestRefresh(reason);
   }
 
   private enterWaitingForKey(reason: string): void {
@@ -245,6 +254,7 @@ export class WebCodecsRenderer {
     if (this.waitingForKey) {
       if (!isKey) {
         this.droppedDeltasWhileWaiting += 1;
+        this.droppedWhileWaitingInWindow += 1;
         if (this.waitingForKeySince === 0) {
           this.waitingForKeySince = now;
         }
@@ -273,14 +283,31 @@ export class WebCodecsRenderer {
       this.waitingRefreshAttempts = 0;
     }
 
-    if (!isKey && this.decoder.decodeQueueSize >= queueThreshold) {
-      // Flush the backed-up decoder queue by re-initializing instead of leaving stale queued
-      // frames behind: otherwise the next keyframe arrives while decodeQueueSize is still high
-      // and the very next delta bounces right back into waitingForKey (1.9s stutter loop).
-      const qLen = this.decoder.decodeQueueSize;
-      this.initDecoder(codec);
-      this.requestRefreshThrottled(`decodeQueueSize=${qLen} (flushed)`, baseRefreshMs);
-      return;
+    const qLen = this.decoder.decodeQueueSize;
+    if (isSoft && qLen >= 6 && now - this.lastCongestionNotifyAt >= WebCodecsRenderer.CONGESTION_NOTIFY_COOLDOWN_MS) {
+      this.lastCongestionNotifyAt = now;
+      this.onCongestion?.(qLen, isSoft);
+    }
+
+    if (!isKey && qLen >= queueThreshold) {
+      this.queueOverflowsInWindow += 1;
+      if (now - this.lastCongestionNotifyAt >= WebCodecsRenderer.CONGESTION_NOTIFY_COOLDOWN_MS) {
+        this.lastCongestionNotifyAt = now;
+        this.onCongestion?.(qLen, isSoft);
+      }
+      // Never destroy the decoder into waitingForKey unless we actually send a keyframe refresh:
+      // flushing while refresh_video is suppressed by cooldown leaves the decoder silently
+      // dropping every delta frame until starvation fires (>2s later).
+      const canFlushWithRefresh = now - this.lastRefreshRequestAt >= baseRefreshMs;
+      if (canFlushWithRefresh || qLen >= queueThreshold * 2) {
+        this.initDecoder(codec);
+        this.forceRequestRefresh(
+          canFlushWithRefresh
+            ? `decodeQueueSize=${qLen} (flushed)`
+            : `decodeQueueSize=${qLen} (hard-ceiling flushed)`,
+        );
+        return;
+      }
     }
 
     if (this.receivedFramesSinceOutput === 0) {
@@ -466,12 +493,21 @@ export class WebCodecsRenderer {
     };
   }
 
-  resetWindowCounts(): { decoded: number; received: number } {
+  resetWindowCounts(): {
+    decoded: number;
+    received: number;
+    overflows: number;
+    droppedWhileWaiting: number;
+  } {
     const decoded = this.decodedFrames;
     const received = this.receivedFramesInWindow;
+    const overflows = this.queueOverflowsInWindow;
+    const droppedWhileWaiting = this.droppedWhileWaitingInWindow;
     this.decodedFrames = 0;
     this.receivedFramesInWindow = 0;
-    return { decoded, received };
+    this.queueOverflowsInWindow = 0;
+    this.droppedWhileWaitingInWindow = 0;
+    return { decoded, received, overflows, droppedWhileWaiting };
   }
 
   resetDecodedCount(): number {

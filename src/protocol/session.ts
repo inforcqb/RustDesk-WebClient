@@ -190,11 +190,15 @@ export class RustDeskWebSession {
   private lastRttMs = 0;
   private authenticated = false;
   private pendingHash: { salt: string; challenge: string } | null = null;
+  private static readonly AUTO_FPS_CAP_CLEAR = 240;
+
   private peerHostname = '';
   private peerSupportsCaptureDisplays = false;
   private peerSupportsAutoFpsCap = false;
+  private userMinFps = 5;
   private userMaxFps = 30;
   private lastAutoFpsCap: number | null = null;
+  private lastCongestionStepAt = 0;
   private fpsCongestedTicks = 0;
   private fpsClearTicks = 0;
   private displays: DisplaySummary[] = [];
@@ -238,6 +242,9 @@ export class RustDeskWebSession {
       },
       () => {
         this.requestRefresh();
+      },
+      (queueSize, isSoftware) => {
+        this.handleDecodeCongestion(queueSize, isSoftware);
       },
     );
     this.audioPlayer = new WebCodecsAudioPlayer();
@@ -1027,8 +1034,12 @@ export class RustDeskWebSession {
         maxFps: cp.maxFps,
       });
       Object.assign(option, policyOpt);
+      this.userMinFps = normalized.minFps;
+      this.userMaxFps = normalized.maxFps;
       rwcLog.info('policy', 'Including saved custom VideoPolicy in LoginRequest', normalized);
     } else if (initOpts?.quality && initOpts.quality in QUALITY_PRESET_ENUM) {
+      this.userMinFps = 5;
+      this.userMaxFps = 30;
       option.image_quality = QUALITY_PRESET_ENUM[initOpts.quality];
     }
 
@@ -1060,51 +1071,88 @@ export class RustDeskWebSession {
       this.sendSessionMessage({
         misc: {
           option: {
-            auto_fps_cap: 0,
+            auto_fps_cap: RustDeskWebSession.AUTO_FPS_CAP_CLEAR,
           },
         },
       });
     }
     this.lastAutoFpsCap = null;
+    this.lastCongestionStepAt = 0;
     this.fpsCongestedTicks = 0;
     this.fpsClearTicks = 0;
+  }
+
+  private applyAutoFpsCap(nextCap: number, reason: string): void {
+    const floor = Math.max(5, Math.min(this.userMinFps, this.userMaxFps));
+    const clamped = Math.max(floor, Math.min(this.userMaxFps, Math.round(nextCap)));
+    if (this.lastAutoFpsCap === clamped) return;
+    // If we are already at the user's max FPS (e.g., minFps == maxFps), no cap is needed.
+    if (clamped >= this.userMaxFps && this.lastAutoFpsCap === null) return;
+    this.lastAutoFpsCap = clamped;
+    this.lastCongestionStepAt = performance.now();
+    this.fpsCongestedTicks = 0;
+    this.fpsClearTicks = 0;
+    rwcLog.info('decoder', `Adaptive FPS backpressure -> ${clamped} FPS (${reason})`);
+    this.sendSessionMessage({
+      misc: {
+        option: this.peerSupportsAutoFpsCap
+          ? { auto_fps_cap: clamped }
+          : { custom_fps: clamped },
+      },
+    });
+  }
+
+  private handleDecodeCongestion(queueSize: number, isSoftware: boolean): void {
+    if (!this.authenticated) return;
+    const now = performance.now();
+    if (now - this.lastCongestionStepAt < 1200) return;
+    const hostEncFps = this.hostTelemetry.encoderFps ?? 0;
+    const baseline = this.lastAutoFpsCap ?? Math.max(this.userMaxFps, hostEncFps || 30);
+    const floor = Math.max(5, Math.min(this.userMinFps, this.userMaxFps));
+    if (baseline <= floor) return;
+    // Step down promptly on active queue buildup (57 -> 34 -> 20 -> 15) instead of waiting
+    // for two 1-second metric ticks while initDecoder repeatedly clears decodeQueueSize to 0.
+    const factor = queueSize >= 14 ? 0.55 : 0.72;
+    const nextCap = Math.max(floor, Math.min(baseline - 3, Math.floor(baseline * factor)));
+    this.applyAutoFpsCap(nextCap, `queue=${queueSize}, soft=${isSoftware}, hostEnc=${hostEncFps}`);
   }
 
   private updateAdaptiveFpsBackpressure(
     decodedFps: number,
     receivedFps: number,
     decodeQueueSize: number,
+    overflows: number,
+    droppedWhileWaiting: number,
     isSoftware: boolean,
   ): void {
     if (!this.authenticated) return;
+    const severe =
+      overflows > 0 ||
+      droppedWhileWaiting >= 15 ||
+      decodeQueueSize >= 8 ||
+      (isSoftware && receivedFps >= 12 && decodedFps > 0 && decodedFps < receivedFps * 0.65);
     const congested =
+      severe ||
       (decodeQueueSize >= 4 && receivedFps > decodedFps + 2) ||
-      (isSoftware && decodeQueueSize >= 3 && receivedFps >= 10) ||
-      decodeQueueSize >= 8;
+      (isSoftware && decodeQueueSize >= 3 && receivedFps >= 10);
 
     if (congested) {
-      this.fpsCongestedTicks += 1;
+      this.fpsCongestedTicks += severe ? 2 : 1;
       this.fpsClearTicks = 0;
       if (this.fpsCongestedTicks < 2) return;
       this.fpsCongestedTicks = 0;
 
       const baseline = this.lastAutoFpsCap ?? Math.max(this.userMaxFps, receivedFps || 30);
-      const measured = decodedFps > 0 ? Math.floor(decodedFps * 0.85) : Math.max(5, Math.floor(baseline * 0.6));
-      const nextCap = Math.max(5, Math.min(this.userMaxFps, measured, baseline - 2));
-      if (this.lastAutoFpsCap === nextCap) return;
-
-      this.lastAutoFpsCap = nextCap;
-      rwcLog.info(
-        'decoder',
-        `Adaptive FPS backpressure -> ${nextCap} FPS (decoded=${decodedFps}, rx=${receivedFps}, queue=${decodeQueueSize}, soft=${isSoftware})`,
+      const floor = Math.max(5, Math.min(this.userMinFps, this.userMaxFps));
+      const measured =
+        decodedFps > 0 && droppedWhileWaiting === 0
+          ? Math.floor(decodedFps * 0.85)
+          : Math.max(floor, Math.floor(baseline * 0.6));
+      const nextCap = Math.max(floor, Math.min(this.userMaxFps, measured, baseline - 2));
+      this.applyAutoFpsCap(
+        nextCap,
+        `decoded=${decodedFps}, rx=${receivedFps}, queue=${decodeQueueSize}, overflows=${overflows}, dropped=${droppedWhileWaiting}, soft=${isSoftware}`,
       );
-      this.sendSessionMessage({
-        misc: {
-          option: this.peerSupportsAutoFpsCap
-            ? { auto_fps_cap: nextCap }
-            : { custom_fps: nextCap },
-        },
-      });
       return;
     }
 
@@ -1112,7 +1160,12 @@ export class RustDeskWebSession {
     if (this.lastAutoFpsCap === null) return;
 
     // Step back up smoothly once the decoder queue stays drained under active video traffic.
-    if (decodeQueueSize <= 1 && receivedFps >= Math.max(4, this.lastAutoFpsCap - 2)) {
+    if (
+      overflows === 0 &&
+      droppedWhileWaiting === 0 &&
+      decodeQueueSize <= 1 &&
+      receivedFps >= Math.max(4, this.lastAutoFpsCap - 2)
+    ) {
       this.fpsClearTicks += 1;
       if (this.fpsClearTicks < 4) return;
       this.fpsClearTicks = 0;
@@ -1124,7 +1177,7 @@ export class RustDeskWebSession {
         this.sendSessionMessage({
           misc: {
             option: this.peerSupportsAutoFpsCap
-              ? { auto_fps_cap: 0 }
+              ? { auto_fps_cap: RustDeskWebSession.AUTO_FPS_CAP_CLEAR }
               : { custom_fps: this.userMaxFps },
           },
         });
@@ -1160,6 +1213,7 @@ export class RustDeskWebSession {
 
   setQualityPreset(preset: QualityPreset): void {
     if (!this.authenticated) return;
+    this.userMinFps = 5;
     this.userMaxFps = 30;
     this.resetAutoFpsControl();
     rwcLog.info('policy', `Switching quality preset -> ${preset} (enum=${QUALITY_PRESET_ENUM[preset]})`);
@@ -1180,6 +1234,7 @@ export class RustDeskWebSession {
   }): void {
     if (!this.authenticated) return;
     const { option, normalized } = this.buildCustomPolicyOption(policy);
+    this.userMinFps = normalized.minFps;
     this.userMaxFps = normalized.maxFps;
     this.resetAutoFpsControl();
     rwcLog.info('policy', 'Applying custom VideoPolicy', normalized);
@@ -1565,12 +1620,20 @@ export class RustDeskWebSession {
   private async emitMetrics(): Promise<void> {
     if (this.closed) return;
     this.metricsTickCount += 1;
-    const { decoded: fps, received: receivedFps } = this.renderer.resetWindowCounts();
+    const { decoded: fps, received: receivedFps, overflows, droppedWhileWaiting } =
+      this.renderer.resetWindowCounts();
     const dec = this.renderer.getStats();
     const bitrateKbps = Math.round((this.bytesInWindow * 8) / 1000);
     this.bytesInWindow = 0;
 
-    this.updateAdaptiveFpsBackpressure(fps, receivedFps, dec.decodeQueueSize, dec.isSoftware);
+    this.updateAdaptiveFpsBackpressure(
+      fps,
+      receivedFps,
+      dec.decodeQueueSize,
+      overflows,
+      droppedWhileWaiting,
+      dec.isSoftware,
+    );
 
     if (this.activeTransport === 'webrtc' && this.webrtc) {
       const rtcRtt = await this.webrtc.getRttMs();
